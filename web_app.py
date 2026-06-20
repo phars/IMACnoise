@@ -140,29 +140,25 @@ if menu == "View Measurements":
             # Interaktív Plotly grafikon létrehozása két Y tengellyel
             fig = make_subplots(specs=[[{"secondary_y": True}]])
             
-            # --- LOGARITMIKUS SKÁLA SZÁMÍTÁSA ---
+            # --- BAL OLDALI Y TENGELY (Lineáris RMS értékek) ---
+            # Most már szándékosan lineáris skálát használunk, hogy a 0 és az 500 jól elkülönüljön
             bg_val = float(selected_row.get('background_rms', 500))
-            if bg_val < 1: bg_val = 1
-            
-            import numpy as np
-            curve_np = np.array(curve_data)
-            curve_np[curve_np < 1] = 1
-            log_curve = 20 * np.log10(curve_np / bg_val)
+            ref_val = float(selected_row.get('reference_rms', 30000))
 
-            # Zajszint görbe (Bal Y tengely - Logaritmikus/dB)
+            # Zajszint görbe (Kék vonal - RMS skálán)
             fig.add_trace(
                 go.Scatter(
                     x=time_axis, 
-                    y=log_curve,
+                    y=curve_data,
                     mode='lines',
-                    name='Noise Level (Relative dB)',
+                    name='Noise Level (RMS)',
                     line=dict(color='royalblue', width=2),
-                    hovertemplate='%{y:.1f} dB relative to limit'
+                    hovertemplate='%{y:.0f} RMS'
                 ),
                 secondary_y=False,
             )
             
-            # Visszaszámláló görbe (Jobb Y tengely)
+            # Visszaszámláló görbe (Narancssárga vonal - Jobb Y tengely)
             rem_curve = selected_row.get('remaining_curve', [])
             if rem_curve and len(rem_curve) > 0:
                 fig.add_trace(
@@ -176,34 +172,33 @@ if menu == "View Measurements":
                     secondary_y=True,
                 )
                 
-            # --- REFERENCIA ÉS LIMIT VONALAK A dB SKÁLÁN ---
-            ref_rms = selected_row.get('reference_rms')
-            if ref_rms is not None:
-                ref_val = float(ref_rms)
-                ref_db = 20 * np.log10(ref_val / bg_val)
-                fig.add_shape(
-                    type="line",
-                    x0=0, y0=ref_db, x1=max(time_axis) if time_axis else 1, y1=ref_db,
-                    line=dict(color="red", width=2, dash="dash"),
-                    xref="x", yref="y1"
-                )
-                fig.add_annotation(
-                    x=max(time_axis) if time_axis else 1, y=ref_db,
-                    text=f"Reference (+{ref_db:.1f} dB)",
-                    showarrow=False, yshift=10, xanchor="right", font=dict(color="red"),
-                    yref="y1"
-                )
-
-            # Noise Limit line (ZÖLD VONAL = FIX 0 dB)
+            # --- FIXÁLT SEGÉDVONALAK (KIFEJEZETTEN AZ RMS SKÁLÁHOZ KÖTVE) ---
+            
+            # Reference line (Piros)
             fig.add_shape(
                 type="line",
-                x0=0, y0=0, x1=max(time_axis) if time_axis else 1, y1=0,
+                x0=0, y0=ref_val, x1=max(time_axis) if time_axis else 1, y1=ref_val,
+                line=dict(color="red", width=2, dash="dash"),
+                xref="x", yref="y1"
+            )
+            fig.add_annotation(
+                x=max(time_axis) if time_axis else 1, y=ref_val,
+                text=f"Reference ({int(ref_val)})",
+                showarrow=False, yshift=10, xanchor="right", font=dict(color="red"),
+                yref="y1"
+            )
+
+            # Noise Limit line (Zöld) - VÉGRE A HELYES MAGASSÁGBAN!
+            # Itt nem vonunk ki semmit, közvetlenül a bg_val (pl. 500) magasságába rajzoljuk.
+            fig.add_shape(
+                type="line",
+                x0=0, y0=bg_val, x1=max(time_axis) if time_axis else 1, y1=bg_val,
                 line=dict(color="green", width=2, dash="dot"),
                 xref="x", yref="y1"
             )
             fig.add_annotation(
-                x=0, y=0,
-                text=f"Noise Limit (0 dB / {int(bg_val)} RMS)",
+                x=0, y=bg_val,
+                text=f"Noise Limit ({int(bg_val)})",
                 showarrow=False, yshift=10, font=dict(color="green"),
                 yref="y1"
             )
@@ -217,10 +212,13 @@ if menu == "View Measurements":
                 showlegend=True
             )
 
-            y_min = min(np.min(log_curve), -5)
-            y_max = max(np.max(log_curve), ref_db) + 5
+            # Skálák tartományának beállítása
+            import numpy as np
+            max_measured = np.max(curve_data) if len(curve_data) > 0 else 0
+            y_max = max(max_measured, ref_val) * 1.1
             
-            fig.update_yaxes(title_text="Noise Level (dB above limit)", secondary_y=False, range=[y_min, y_max])
+            # Kényszerítjük, hogy a skála alja 0 legyen, a teteje pedig a zajcsúcs vagy a referencia
+            fig.update_yaxes(title_text="RMS Noise Level", secondary_y=False, range=[0, y_max])
             fig.update_yaxes(title_text="Countdown", secondary_y=True, range=[0, 10.5])
             
             st.plotly_chart(fig, use_container_width=True)
