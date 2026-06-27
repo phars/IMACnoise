@@ -71,3 +71,10 @@ Ha bárhonnan (mobilnetről is) látni akarod:
 
 ## Adatlekérés (GUI)
 A mérési görbe lekérhető a `gui_example.py` használatával a soros porton keresztül, vagy megtekinthető a Supabase adatbázisban.
+
+---
+
+## Fontos Megjegyzés Fejlesztőknek (Junie)
+
+A projekt jelenlegi állapota (firmware, WiFi AP, aszinkron webszerver, mobil felület és kalibrációs logika) stabil és megfelelően működik. 
+**Szigorú előírás:** A meglévő, jól működő kódrészletekhez (különösen a `Firmware/IMACnoise/IMACnoise.ino` központi logikájához) csak akkor szabad hozzányúlni, ha az elengedhetetlenül szükséges, és **minden ilyen módosítást előzetesen egyeztetni kell a felhasználóval.**
