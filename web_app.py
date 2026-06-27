@@ -127,6 +127,9 @@ if menu == "View Measurements":
             duration = selected_row.get('duration_ms', 0)
             st.metric("Duration", f"{duration/1000} s" if duration else 'N/A')
             st.metric("Final Value", f"{selected_row.get('final_remaining', 'N/A')}")
+            rpm = selected_row.get('max_rpm')
+            if rpm:
+                st.metric("Detected RPM", f"{int(rpm)} RPM")
 
         # Grafikon rajzolása (Interaktív Plotly változat) két Y tengellyel
         st.subheader("Measurement Curve")
@@ -266,6 +269,20 @@ elif menu == "Device Settings":
         new_silent = st.number_input("Silence calibration duration (seconds)", value=int(config_data.get('silent_seconds', 30)))
         
         st.write("---")
+        st.write("✈️ Engine & Propeller Config")
+        new_cyl = st.number_input("Cylinders", value=int(config_data.get('engine_cylinders', 1)), min_value=1, max_value=12)
+        new_stroke = st.selectbox("Strokes", options=[2, 4], index=[2, 4].index(int(config_data.get('engine_strokes', 2))))
+        new_blades = st.number_input("Propeller Blades", value=int(config_data.get('prop_blades', 2)), min_value=1, max_value=6)
+        new_rpm_mode = st.selectbox("RPM Detection Mode", options=["Off", "Propeller", "Motor"], index=int(config_data.get('rpm_mode', 1)))
+        rpm_mode_idx = ["Off", "Propeller", "Motor"].index(new_rpm_mode)
+
+        st.write("---")
+        st.write("🎓 Training Data (RMS)")
+        t_rms0 = st.number_input("Idle (9.5) RMS", value=float(config_data.get('trained_rms_0', 0.0)))
+        t_rms1 = st.number_input("Mid (6.0) RMS", value=float(config_data.get('trained_rms_1', 0.0)))
+        t_rms2 = st.number_input("Full (3.0) RMS", value=float(config_data.get('trained_rms_2', 0.0)))
+
+        st.write("---")
         st.write("📡 WiFi Settings")
         new_wifi_ssid = st.text_input("WiFi Network Name (SSID)", value=config_data.get('wifi_ssid', ''))
         new_wifi_pass = st.text_input("WiFi Password", value=config_data.get('wifi_pass', ''), type="password")
@@ -282,6 +299,13 @@ elif menu == "Device Settings":
                 "show_noise_indicator": show_indicator,
                 "calibrate_seconds": new_calib,
                 "silent_seconds": new_silent,
+                "engine_cylinders": new_cyl,
+                "engine_strokes": new_stroke,
+                "prop_blades": new_blades,
+                "rpm_mode": rpm_mode_idx,
+                "trained_rms_0": t_rms0,
+                "trained_rms_1": t_rms1,
+                "trained_rms_2": t_rms2,
                 "wifi_ssid": new_wifi_ssid,
                 "wifi_pass": new_wifi_pass,
                 "updated_at": datetime.now(timezone.utc).isoformat()
