@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>IMACnoise - Helyi Konzultáció</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <style>
+        body { font-family: sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 20px; }
+        .container { max-width: 800px; margin: auto; }
+        h1 { color: #00e676; text-align: center; }
+        .card { background: #1e1e1e; padding: 20px; border-radius: 10px; margin-bottom: 20px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+        .stat-item { background: #2c2c2c; padding: 10px; border-radius: 5px; text-align: center; }
+        .stat-value { font-size: 1.2em; font-weight: bold; color: #00e676; }
+        .btn { background: #00e676; color: black; border: none; padding: 10px 20px; border-radius: 5px; cursor: pointer; width: 100%; font-size: 1em; }
+        .btn:hover { background: #00c853; }
+        canvas { width: 100% !important; height: auto !important; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>IMACnoise S3</h1>
+        
+        <div class="card">
+            <h3>Legutóbbi mérés</h3>
+            <div class="stats">
+                <div class="stat-item">Átlag RMS<br><span id="avg-rms">-</span></div>
+                <div class="stat-item">Max RMS<br><span id="max-rms">-</span></div>
+                <div class="stat-item">Hossz<br><span id="duration">-</span>s</div>
+                <div class="stat-item">Referencia<br><span id="ref-rms">-</span></div>
+            </div>
+        </div>
+
+        <div class="card">
+            <canvas id="rmsChart"></canvas>
+        </div>
+
+        <button class="btn" onclick="fetchData()">Frissítés</button>
+    </div>
+
+    <script>
+        let chart;
+        async function fetchData() {
+            try {
+                const response = await fetch('/api/data');
+                const data = await response.json();
+                
+                document.getElementById('avg-rms').innerText = data.avg_rms;
+                document.getElementById('max-rms').innerText = data.max_rms;
+                document.getElementById('duration').innerText = (data.duration_ms / 1000).toFixed(1);
+                document.getElementById('ref-rms').innerText = data.reference_rms;
+
+                const labels = data.curve.map((_, i) => (i * data.sample_period_ms / 1000).toFixed(1));
+                
+                if (chart) chart.destroy();
+                const ctx = document.getElementById('rmsChart').getContext('2d');
+                chart = new Chart(ctx, {
+                    type: 'line',
+                    data: {
+                        labels: labels,
+                        datasets: [{
+                            label: 'Zajszint (RMS)',
+                            data: data.curve,
+                            borderColor: '#00e676',
+                            borderWidth: 1,
+                            pointRadius: 0,
+                            fill: true,
+                            backgroundColor: 'rgba(0, 230, 118, 0.1)'
+                        }]
+                    },
+                    options: {
+                        responsive: true,
+                        scales: {
+                            x: { display: true, title: { display: true, text: 'Idő (s)', color: '#aaa' }, ticks: { color: '#888' } },
+                            y: { display: true, title: { display: true, text: 'RMS', color: '#aaa' }, ticks: { color: '#888' } }
+                        },
+                        plugins: { legend: { labels: { color: '#e0e0e0' } } }
+                    }
+                });
+            } catch (e) {
+                console.error("Hiba az adatok lekérésekor", e);
+                alert("Nem sikerült elérni az ESP32-t. Ellenőrizd a WiFi kapcsolatot!");
+            }
+        }
+        window.onload = fetchData;
+    </script>
+</body>
+</html>
