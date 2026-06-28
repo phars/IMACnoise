@@ -7,13 +7,13 @@ Ez az eszköz egy ESP32-S3 alapú zajszint- és zajdózis-mérő, amely I2S mikr
 ### 7-szegmenses kijelző (74HC595 shift regiszterrel)
 | Vezeték | ESP32-S3 Pin | Megjegyzés |
 | :--- | :--- | :--- |
-| **SER** (Adat) | GPIO 16 | Shift regiszter adat bemenet (PSRAM kompatibilis) |
-| **SRCLK** (Órajel) | GPIO 17 | Shift regiszter órajel (PSRAM kompatibilis) |
-| **RCLK** (Latch) | GPIO 18 | Tároló regiszter órajel (PSRAM kompatibilis) |
+| **SER** (Adat) | GPIO 16 | Shift regiszter adat bemenet (Nálad ez a stabil) |
+| **SRCLK** (Órajel) | GPIO 17 | Shift regiszter órajel (Nálad ez a stabil) |
+| **RCLK** (Latch) | GPIO 18 | Tároló regiszter órajel (Nálad ez a stabil) |
 | **VCC** | 3.3V / 5V | Kijelzőtől függően |
 | **GND** | GND | Közös földelés |
 
-**Fontos:** Az ESP32-S3 8MB Octal PSRAM verziójánál a GPIO 35, 36 és 37 lábak belsőleg le vannak foglalva a memória-eléréshez (SPIIO6/7 és DQS vonalak). Ha ezeket használod a kijelzőhöz, a rendszer bizonytalanul fog működni, vibrálhat a kijelző vagy lefagyhat a chip. Mindig a **16, 17, 18** lábakat használd!
+**Fontos:** Bár bizonyos dokumentációk szerint az Octal PSRAM használhatja a GPIO 16-18 lábakat, a te hardvereden ezek bizonyultak működőképesnek a kijelzőhöz. Ha mégis fagyást vagy memóriahibát tapasztalsz, érdemes lehet a GPIO 7, 8, 21 lábakra átkötni a hardvert.
 
 ### INMP441 I2S Mikrofon
 | Vezeték | ESP32-S3 Pin | Megjegyzés |
@@ -33,6 +33,22 @@ Ez az eszköz egy ESP32-S3 alapú zajszint- és zajdózis-mérő, amely I2S mikr
 
 ## Szoftver Beállítások
 
+### Arduino IDE Tools Beállítások (ESP32-S3 8MB PSRAM)
+A stabil működéshez és a 8MB memória kihasználásához az alábbiakat állítsd be:
+- **Board:** `ESP32S3 Dev Module`
+- **USB CDC On Boot:** `Enabled` (Soros monitor eléréséhez)
+- **CPU Frequency:** `240MHz (WiFi/BT)`
+- **Flash Mode:** `OPI 80MHz` (Ha nem indul, próbáld meg a `QIO` módot!)
+- **Partition Scheme:** `Huge APP (3MB No OTA/1MB SPIFFS)`
+- **PSRAM:** `OPI PSRAM` ✅
+
+### Hibaelhárítás: Boot Loop és "mode:DIO/DOUT" hiba
+Ha a soros monitoron `mode:DIO` vagy `mode:DOUT` feliratot látsz, de a gép folyamatosan újraindul (`rst:0x1` vagy `rst:0x10`):
+1. **Flash Törlése:** Kapcsold be a **Tools -> Erase All Flash Before Sketch Upload -> Enabled** opciót. Ez kényszeríti a chipet az új partíciós tábla és bootloader elfogadására.
+2. **PSRAM Teszt:** Állítsd a **PSRAM**-ot **"Disabled"** állapotra az IDE-ben, és töltsd fel a kódot. Ha így elindul a soros monitor (megjelenik a szöveg), akkor a memóriabeállítás a hibás.
+3. **Flash/PSRAM Eltérés:** Sok 8MB-os S3 modulnál a Flash memória csak a `DIO` vagy `QIO` sebességet bírja, miközben a PSRAM `OPI` módú. Ilyenkor állítsd a **Flash Mode**-ot **DIO 80MHz**-re (vagy QIO-ra), de a **PSRAM** maradjon **OPI PSRAM**.
+4. **Partition Scheme:** Ha a chipen csak 4MB Flash van, a **Huge APP** partíció nem fog elférni. Próbáld ki a **"Default 4MB with spiffs"** beállítást.
+
 ### Szegmenskiosztás (Bemért táblázat)
 A kijelző bit-sorrendje az egyedi bekötés alapján:
 ```cpp
@@ -51,7 +67,7 @@ A kijelző bit-sorrendje az egyedi bekötés alapján:
 A mérési adatokat bárhonnan megnézheted a mobilodon is. Ehhez két lehetőséged van:
 
 ### 1. Helyi elérés (Access Point módban)
-Amikor a telefonoddal az **IMACnoise-S3** WiFi hálózatra csatlakozol:
+Amikor a telefonoddal az **IMACnoise-S3** WiFi hálózatra csatlakozol (alapértelmezésben nyílt hálózat, jelszó nélkül):
 1. Nyisd meg a böngészőt.
 2. Írd be a címsorba: **`http://192.168.4.1`** (Ez a legbiztosabb módszer).
 3. A főoldal alján találsz egy diszkrét **Adminisztrációs felület** linket, amivel eléred a beállításokat.
@@ -75,7 +91,7 @@ Ha bárhonnan (mobilnetről is) látni akarod:
 ## Adminisztrációs Felület
 Az adminisztrációs felület a `http://192.168.4.1/admin` címen érhető el. Itt az alábbi funkciók találhatók:
 - **Hárompontos tanítás:** A motor hangjának „megtanítása” három különböző munkaponton (alapjárat, közepes gáz, teljes gáz).
-- **Rendszer Paraméterek:** Módosítható az admin jelszó, az eszköz saját WiFi (AP) neve és jelszava, valamint a felhőalapú mentés (Supabase) adatai.
+- **Rendszer Paraméterek:** Módosítható az admin jelszó, az eszköz saját WiFi (AP) neve és jelszava (ha jelszavas védelmet szeretnél), valamint a felhőalapú mentés (Supabase) adatai.
 - **Fordulatszám (RPM) mérés:** Beállítható a motor típusa (hengerek száma, ütem, légcsavar tollak) a pontos RPM kijelzéshez.
 
 ## Kalibráció és Pontszámítás

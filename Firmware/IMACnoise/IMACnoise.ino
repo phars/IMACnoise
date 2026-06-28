@@ -87,12 +87,12 @@ void stopMeasurement();
 void showH();
 void startBeep();
 void stopBeep();
+void connectWiFi();
 
 // --------------------
 // WiFi / Supabase
-// --------------------
 String AP_SSID = "IMACnoise-S3";
-String AP_PASS = "zajmeres123";
+String AP_PASS = ""; // Alapértelmezésben nyílt WiFi (jelszó nélkül)
 String ADMIN_PASS = "zajmeres123";
 
 String WIFI_SSID_FALLBACK = "iPhone(4)";
@@ -100,6 +100,11 @@ String WIFI_PASS_FALLBACK = "harsfalvi123";
 
 String current_wifi_ssid = "wifi2.4";
 String current_wifi_pass = "lzx876HP4321";
+
+bool wifiConnecting = false;
+String wifiConnectingSSID = "";
+unsigned long wifiConnectStartMs = 0;
+int wifiRetryStep = 0; // 0: idle, 1: hotspot, 2: home
 
 // Supabase Project URL + REST endpoint
 String SUPABASE_URL = "https://hsyhxmvfgtqvbicjjhui.supabase.co/rest/v1/measurements";
@@ -202,9 +207,9 @@ float targetScores[3] = {9.5f, 6.0f, 3.0f};
 // --------------------
 // Hardver pinek
 // --------------------
-// FONTOS: a regi 35/36/37 az ESP32-S3-on az OKTALIS PSRAM vonalai (SPIIO6/7, DQS).
-// PSRAM-os modulnal ezek nem hasznalhatok megbizhatoan GPIO-kent -> innen jott a
-// kijelzo "egyszer mukodik, egyszer nem" hibaja. Athelyezve biztonsagos labakra.
+// FONTOS: Az ESP32-S3 Octal (OPI) PSRAM verziójánál a GPIO 33-37 és a 26-32 tartomány 
+// belsőleg foglalt vagy kerülendő. A GPIO 4, 5, 6 a mikrofoné (I2S). 
+// A 7, 8, 21 lábak biztonságosak, nem ütköznek a perifériákkal.
 // Bekotes: 595 SER(14.lab)->16, SRCLK(11.lab)->17, RCLK/Latch(12.lab)->18.
 #define PIN_SER     16  // GPIO 16 -> 595 SER / DS
 #define PIN_SRCLK   17  // GPIO 17 -> 595 SRCLK / SHCP
@@ -405,11 +410,20 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             <div class="card">
                 <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">WiFi Kliens (Internet)</h3>
                 <div id="sta-info" class="info" style="color:#eee; line-height:1.6;">-</div>
+                <button id="retry-wifi-btn" class="btn" onclick="retryWifi()" style="display:none; background:#2196F3; margin-top:10px;">Csatlakozás megkísérlése</button>
             </div>
             <div class="card">
                 <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Access Point (Saját hálózat)</h3>
                 <div id="ap-info" class="info" style="color:#eee; line-height:1.6;">-</div>
                 <div id="ap-clients" style="margin-top:10px; font-size:0.9em; color:#aaa;"></div>
+            </div>
+            <div class="card" style="border: 1px solid #333; font-size: 0.85em;">
+                <h3 style="color: #00e676; margin-top: 0; font-size: 1.1em;">Rendszerinformáció</h3>
+                <div style="display: flex; flex-direction: column; gap: 5px; color: #bbb;">
+                    <div>Szabad RAM: <span id="sys-heap-net-admin" style="color: #eee;">-</span> KB</div>
+                    <div>Összes PSRAM: <span id="sys-psram-total-net-admin" style="color: #eee;">-</span> KB</div>
+                    <div>Szabad PSRAM: <span id="sys-psram-free-net-admin" style="color: #eee;">-</span> KB</div>
+                </div>
             </div>
             <div class="card">
                 <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Legutóbbi látogatók</h3>
@@ -916,6 +930,16 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 if (response.ok) alert('Beállítások elmentve!'); else alert('Hiba a mentés során!');
             } catch (e) { alert('Hiba: ' + e); }
         }
+        async function retryWifi() {
+            const btn = document.getElementById('retry-wifi-btn');
+            if(btn) btn.disabled = true;
+            try {
+                await fetch('/api/retry_wifi', { method: 'POST' });
+                alert('WiFi csatlakozási kísérlet elindítva. Kérlek várj kb. 15 másodpercet.');
+            } catch (e) { alert('Hiba: ' + e); }
+            if(btn) btn.disabled = false;
+        }
+
         async function fetchStats() {
             try {
                 const response = await fetch('/api/stats');
@@ -924,7 +948,11 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     const sta = data.sta;
                     document.getElementById('sta-info').innerHTML = sta.connected ? 
                         `SSID: ${sta.ssid}<br>IP: ${sta.ip}<br>Jelerősség: ${sta.rssi} dBm` : 
-                        "Nincs csatlakozva külső hálózathoz.";
+                        (sta.connecting ? `Csatlakozás: <b>${sta.connecting_to}</b>...` : "Nincs csatlakozva külső hálózathoz.");
+                    
+                    if(document.getElementById('retry-wifi-btn')) {
+                        document.getElementById('retry-wifi-btn').style.display = sta.connected ? "none" : "block";
+                    }
                 }
                 if(document.getElementById('ap-info')) {
                     const ap = data.ap;
@@ -948,8 +976,10 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     logHtml += "</table>";
                     document.getElementById('visitor-log').innerHTML = logHtml;
                 }
-                if(data.heap && document.getElementById('sys-heap')) {
-                    document.getElementById('sys-heap').innerText = Math.round(data.heap / 1024);
+                if(data.heap) {
+                    if(document.getElementById('sys-heap-net-admin')) document.getElementById('sys-heap-net-admin').innerText = Math.round(data.heap / 1024);
+                    if(document.getElementById('sys-psram-total-net-admin')) document.getElementById('sys-psram-total-net-admin').innerText = Math.round(data.psram_total / 1024);
+                    if(document.getElementById('sys-psram-free-net-admin')) document.getElementById('sys-psram-free-net-admin').innerText = Math.round(data.psram_free / 1024);
                 }
             } catch (e) { console.error(e); }
         }
@@ -1040,11 +1070,20 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             <div class="card">
                 <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">WiFi Kliens (Internet)</h3>
                 <div id="sta-info" class="info" style="color:#eee; line-height:1.6;">-</div>
+                <button id="retry-wifi-btn" class="btn" onclick="retryWifi()" style="display:none; background:#2196F3; margin-top:10px;">Csatlakozás megkísérlése</button>
             </div>
             <div class="card">
                 <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Access Point (Saját hálózat)</h3>
                 <div id="ap-info" class="info" style="color:#eee; line-height:1.6;">-</div>
                 <div id="ap-clients" style="margin-top:10px; font-size:0.9em; color:#aaa;"></div>
+            </div>
+            <div class="card" style="border: 1px solid #333; font-size: 0.85em;">
+                <h3 style="color: #00e676; margin-top: 0; font-size: 1.1em;">Rendszerinformáció</h3>
+                <div style="display: flex; flex-direction: column; gap: 5px; color: #bbb;">
+                    <div>Szabad RAM: <span id="sys-heap-net-user" style="color: #eee;">-</span> KB</div>
+                    <div>Összes PSRAM: <span id="sys-psram-total-net-user" style="color: #eee;">-</span> KB</div>
+                    <div>Szabad PSRAM: <span id="sys-psram-free-net-user" style="color: #eee;">-</span> KB</div>
+                </div>
             </div>
             <div class="card">
                 <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Legutóbbi látogatók</h3>
@@ -1258,6 +1297,16 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         async function ackMeasurement() { try { await fetch('/api/ack', { method: 'POST' }); setTimeout(fetchData, 500); } catch (e) { console.error(e); } }
         async function pauseMeasurement() { try { await fetch('/api/pause', { method: 'POST' }); fetchData(); } catch (e) { console.error(e); } }
         
+        async function retryWifi() {
+            const btn = document.getElementById('retry-wifi-btn');
+            if(btn) btn.disabled = true;
+            try {
+                await fetch('/api/retry_wifi', { method: 'POST' });
+                alert('WiFi csatlakozási kísérlet elindítva. Kérlek várj kb. 15 másodpercet.');
+            } catch (e) { alert('Hiba: ' + e); }
+            if(btn) btn.disabled = false;
+        }
+
         async function fetchStats() {
             try {
                 const response = await fetch('/api/stats');
@@ -1266,7 +1315,11 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     const sta = data.sta;
                     document.getElementById('sta-info').innerHTML = sta.connected ? 
                         `SSID: ${sta.ssid}<br>IP: ${sta.ip}<br>Jelerősség: ${sta.rssi} dBm` : 
-                        "Nincs csatlakozva külső hálózathoz.";
+                        (sta.connecting ? `Csatlakozás: <b>${sta.connecting_to}</b>...` : "Nincs csatlakozva külső hálózathoz.");
+                    
+                    if(document.getElementById('retry-wifi-btn')) {
+                        document.getElementById('retry-wifi-btn').style.display = sta.connected ? "none" : "block";
+                    }
                 }
                 if(document.getElementById('ap-info')) {
                     const ap = data.ap;
@@ -1289,6 +1342,11 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     });
                     logHtml += "</table>";
                     document.getElementById('visitor-log').innerHTML = logHtml;
+                }
+                if(data.heap) {
+                    if(document.getElementById('sys-heap-net-user')) document.getElementById('sys-heap-net-user').innerText = Math.round(data.heap / 1024);
+                    if(document.getElementById('sys-psram-total-net-user')) document.getElementById('sys-psram-total-net-user').innerText = Math.round(data.psram_total / 1024);
+                    if(document.getElementById('sys-psram-free-net-user')) document.getElementById('sys-psram-free-net-user').innerText = Math.round(data.psram_free / 1024);
                 }
             } catch (e) { console.error(e); }
         }
@@ -1360,6 +1418,13 @@ void setupWebserver() {
   });
 
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
+    // Ellenőrizzük a szabad slotokat (WiFi kliensek száma)
+    int clients = WiFi.softAPgetStationNum();
+    if (clients >= 8) {
+        request->send(200, "text/html", "<html><head><meta charset='UTF-8'></head><body style='background:#121212;color:white;text-align:center;padding:50px;'><h1>Nincs szabad slot!</h1><p>Sajnos túl sokan csatlakoznak egyszerre az eszközhöz (max 8 fő).<br>Kérjük próbáld meg később!</p></body></html>");
+        return;
+    }
+    
     logVisit(request->client()->remoteIP().toString(), "User");
     AsyncWebServerResponse *response = request->beginResponse_P(200, "text/html", INDEX_HTML);
     request->send(response);
@@ -1399,12 +1464,21 @@ void setupWebserver() {
        return;
     }
 
-    // Bármit, ami nem a fix IP vagy a várt nevek, irányítsunk a főoldalra
-    if (host != "192.168.4.1" && !host.startsWith("imacnoise")) {
-      Serial.printf("Captive Portal Redirect: %s%s\n", host.c_str(), url.c_str());
+    // Ha nem API hívás, és nem találtuk meg, irányítsunk a főoldalra (Captive Portal segédlet)
+    if (!url.startsWith("/api/")) {
+      Serial.printf("Redirect to root: %s%s\n", host.c_str(), url.c_str());
       request->redirect("http://192.168.4.1/");
     } else {
-      request->send(404, "text/plain", "Az oldal nem talalhato. Hasznald: http://192.168.4.1/admin");
+      request->send(404, "application/json", "{\"error\":\"Not found\"}");
+    }
+  });
+
+  server.on("/api/retry_wifi", HTTP_POST, [](AsyncWebServerRequest *request){
+    if (wifiConnecting) {
+        request->send(400, "text/plain", "WiFi csatlakozas mar folyamatban van.");
+    } else {
+        connectWiFi();
+        request->send(200, "text/plain", "WiFi csatlakozas megkezdve.");
     }
   });
 
@@ -1412,12 +1486,16 @@ void setupWebserver() {
     DynamicJsonDocument doc(4096);
     doc["uptime"] = millis() / 1000;
     doc["heap"] = ESP.getFreeHeap();
+    doc["psram_total"] = ESP.getPsramSize();
+    doc["psram_free"] = ESP.getFreePsram();
     
     JsonObject sta = doc.createNestedObject("sta");
     sta["connected"] = (WiFi.status() == WL_CONNECTED);
     sta["ssid"] = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : "Nincs";
     sta["ip"] = WiFi.localIP().toString();
     sta["rssi"] = WiFi.RSSI();
+    sta["connecting"] = wifiConnecting;
+    sta["connecting_to"] = wifiConnectingSSID;
     
     JsonObject ap = doc.createNestedObject("ap");
     ap["ssid"] = AP_SSID;
@@ -1449,32 +1527,26 @@ void setupWebserver() {
   });
 
   server.on("/api/data", HTTP_GET, [](AsyncWebServerRequest *request){
-    // 48KB eleg a downsampled gorbeknek es a spektrumnak
-    DynamicJsonDocument doc(48 * 1024); 
+    // Használjunk heap-et a nagy JSON dokumentumhoz
+    DynamicJsonDocument* docPtr = new DynamicJsonDocument(32 * 1024);
+    DynamicJsonDocument& doc = *docPtr;
+    
     doc["avg_rms"] = (uint32_t)smoothedRms;
     doc["motor_rms"] = (uint32_t)smoothedMotorRms;
     doc["rpm"] = (uint32_t)smoothedRpm;
-    doc["max_rms"] = (uint32_t)smoothedRms; 
     doc["final_remaining"] = remaining;
     
-    // Rendszerinfó
     doc["heap"] = ESP.getFreeHeap();
     doc["psram_free"] = ESP.getFreePsram();
 
-    if (running && paused) {
-      doc["status"] = "paused";
-    } else if (running) {
-      doc["status"] = "running";
-    } else if (waitingForAck) {
-      doc["status"] = "finished";
-    } else {
-      doc["status"] = "idle";
-      doc["final_remaining"] = 10.0f; 
-    }
+    if (running && paused) doc["status"] = "paused";
+    else if (running) doc["status"] = "running";
+    else if (waitingForAck) doc["status"] = "finished";
+    else doc["status"] = "idle";
     
     doc["cloud_status"] = cloudUploadStatus;
 
-    // Becsült pontszám számítása
+    // Becsült pontszám
     float ratio = 0;
     float effRms = (float)smoothedMotorRms - (float)backgroundRms;
     if (effRms < 0) effRms = 0;
@@ -1488,33 +1560,30 @@ void setupWebserver() {
     if (estScore < 0) estScore = 0;
     doc["estimated_score"] = estScore;
 
-    // Hozzáadjuk a spektrum adatokat (0-8000 Hz)
     JsonArray spec = doc.createNestedArray("spectrum");
     for (int i = 0; i < 512; i++) {
-        spec.add(spectrum_data[i]);
+        spec.add((int)spectrum_data[i]);
     }
 
     if (dataPointCount > 0) {
       JsonArray curve = doc.createNestedArray("curve");
       int step = 1;
       if (dataPointCount > 600) step = dataPointCount / 300;
-      for (int i = 0; i < dataPointCount; i += step) {
-        curve.add(rmsHistory[i]);
-      }
+      for (int i = 0; i < dataPointCount; i += step) curve.add(rmsHistory[i]);
+      
       JsonArray rem = doc.createNestedArray("remaining_curve");
-      for (int i = 0; i < dataPointCount; i += step) {
-        rem.add(remainingHistory[i] / 10.0f);
-      }
+      for (int i = 0; i < dataPointCount; i += step) rem.add(remainingHistory[i] / 10.0f);
+      
       JsonArray freq = doc.createNestedArray("freq_curve");
-      for (int i = 0; i < dataPointCount; i += step) {
-        freq.add(freqHistory[i]);
-      }
+      for (int i = 0; i < dataPointCount; i += step) freq.add(freqHistory[i]);
+      
       doc["step"] = step;
     }
 
     AsyncResponseStream *response = request->beginResponseStream("application/json");
     serializeJson(doc, *response);
     request->send(response);
+    delete docPtr;
   });
 
   server.on("/api/start_training", HTTP_POST, [](AsyncWebServerRequest *request){
@@ -1926,9 +1995,22 @@ void setupWebserver() {
 }
 
 void setupAP() {
+  if (AP_SSID == "" || AP_SSID == "NULL") AP_SSID = "IMACnoise-S3";
+  
+  // WPA2 jelszó minimum 8 karakter. Ha rövidebb vagy üres, nyílt hálózatot hozunk létre.
+  const char* pass = (AP_PASS.length() >= 8) ? AP_PASS.c_str() : NULL;
+
+  Serial.printf("AP SSID: %s, BIZTONSÁG: %s\n", AP_SSID.c_str(), (pass ? "WPA2" : "NYÍLT"));
+
+  // Teljes WiFi reset és mód beállítása
+  WiFi.softAPdisconnect(true);
+  WiFi.disconnect(true);
+  WiFi.mode(WIFI_OFF);
+  delay(200);
+  
   WiFi.mode(WIFI_AP_STA);
-  WiFi.setSleep(false); // Fontos a stabil kapcsolatért
-  WiFi.setTxPower(WIFI_POWER_19_5dBm); // Maximális adóteljesítmény
+  WiFi.setSleep(false);
+  WiFi.setTxPower(WIFI_POWER_19_5dBm);
   delay(200);
 
   // Fix IP cím beállítása
@@ -1936,33 +2018,24 @@ void setupAP() {
   IPAddress gateway(192, 168, 4, 1);
   IPAddress subnet(255, 255, 255, 0);
   
-  if (!WiFi.softAPConfig(local_ip, gateway, subnet)) {
-    Serial.println("SoftAP Config SIKERTELEN.");
-  }
+  WiFi.softAPConfig(local_ip, gateway, subnet);
 
-  // A max_connection alapértelmezés szerint 4, de az ESP32-nél felemelhető (max 10-ig)
-  // Itt 8-at állítunk be, hogy többen is rá tudjanak csatlakozni.
   // Csatorna: 1, Rejtett: 0, Max kliens: 8
-  bool success = WiFi.softAP(AP_SSID, AP_PASS, 1, 0, 8);
+  bool success = WiFi.softAP(AP_SSID.c_str(), pass, 1, 0, 8);
   
   if (success) {
-    Serial.println("Access Point elindult (max 8 kliens).");
+    Serial.println("Access Point elindult.");
   } else {
-    Serial.println("Access Point inditasa SIKERTELEN. Proba jelszo nelkul...");
-    success = WiFi.softAP(AP_SSID);
+    Serial.println("Access Point inditasa SIKERTELEN.");
   }
   
+  delay(200);
   dnsServer.start(DNS_PORT, "*", local_ip);
   Serial.println("DNS szerver (Captive Portal) elindult.");
   
-  delay(500);
   IPAddress IP = WiFi.softAPIP();
   Serial.print("Access Point IP cime: ");
   Serial.println(IP);
-  
-  if (IP[0] == 0) {
-     Serial.println("HIBA: Az AP nem kapott IP cimet!");
-  }
 }
 
 // --------------------
@@ -2232,11 +2305,74 @@ void endBeep()
 // --------------------
 // WiFi és Supabase feltöltés
 // --------------------
-bool tryConnect(String ssid, String pass, int timeout_s = 10)
+void startWifiConnect(int step) {
+  String ssid = "";
+  String pass = "";
+
+  if (step == 1) {
+    ssid = WIFI_SSID_FALLBACK;
+    pass = WIFI_PASS_FALLBACK;
+  } else if (step == 2) {
+    ssid = current_wifi_ssid;
+    pass = current_wifi_pass;
+  }
+
+  if (ssid == "" || ssid == "NULL") {
+    if (step == 1) startWifiConnect(2);
+    else {
+        wifiConnecting = false;
+        wifiConnectingSSID = "";
+        wifiRetryStep = 0;
+    }
+    return;
+  }
+
+  Serial.printf("\nWiFi csatlakozas inditasa (aszinkron, lepes %d): %s\n", step, ssid.c_str());
+  wifiConnectingSSID = ssid;
+  
+  // Megallitjuk az elozo probalkozast ha van, hogy elkeruljuk a "cannot set config" hibat
+  // Az S3 eseten a disconnect(false) utan kell egy kis ido a stabilizaciohoz
+  WiFi.disconnect(false);
+  delay(200);
+  
+  WiFi.begin(ssid.c_str(), pass.c_str());
+  
+  wifiConnecting = true;
+  wifiConnectStartMs = millis();
+  wifiRetryStep = step;
+}
+
+void handleWifiAsync() {
+  if (!wifiConnecting) return;
+
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("\nWiFi OK (aszinkron)");
+    wifiConnecting = false;
+    wifiConnectingSSID = "";
+    wifiRetryStep = 0;
+    return;
+  }
+
+  // 15 másodperc timeout
+  if (millis() - wifiConnectStartMs > 15000) {
+    Serial.printf("\nWiFi timeout (lepes %d)\n", wifiRetryStep);
+    if (wifiRetryStep == 1) {
+      startWifiConnect(2);
+    } else {
+      wifiConnecting = false;
+      wifiConnectingSSID = "";
+      wifiRetryStep = 0;
+      Serial.println("Minden WiFi probalkozas sikertelen (aszinkron).");
+    }
+  }
+}
+
+bool tryConnect(String ssid, String pass, int timeout_s = 15)
 {
   if (ssid == "" || ssid == "NULL") return false;
+  if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == ssid) return true;
 
-  Serial.printf("\nWiFi csatlakozas proba: %s ", ssid.c_str());
+  Serial.printf("\nWiFi csatlakozas proba (blokkolo): %s ", ssid.c_str());
   WiFi.begin(ssid.c_str(), pass.c_str());
 
   int attempts = 0;
@@ -2257,18 +2393,13 @@ bool tryConnect(String ssid, String pass, int timeout_s = 10)
 
 void connectWiFi()
 {
-  if (WiFi.status() == WL_CONNECTED) return;
+  if (WiFi.status() == WL_CONNECTED || wifiConnecting) return;
 
   // Fontos: Maradjunk AP+STA módban, hogy a weboldal ne szűnjön meg!
   WiFi.mode(WIFI_AP_STA);
-
-  // 1. Próbáljuk a mentett hálózatot
-  if (tryConnect(current_wifi_ssid, current_wifi_pass)) return;
-
-  // 2. Ha nem sikerült, próbáljuk a telefon fallback-et
-  if (tryConnect(WIFI_SSID_FALLBACK.c_str(), WIFI_PASS_FALLBACK.c_str())) return;
-
-  Serial.println("Minden WiFi kapcsolat sikertelen!");
+  WiFi.setSleep(false);
+  
+  startWifiConnect(1);
 }
 
 void fetchConfig()
@@ -2447,8 +2578,16 @@ void sendDataToSupabase()
 {
   if (dataPointCount == 0) return;
   
-  // Csak akkor állunk neki, ha van értelme (van WiFi kapcsolat)
-  // Ha csak AP módban vagyunk, a Supabase úgysem érhető el.
+  // Próbáljunk meg újracsatlakozni, ha mérés közben elveszett volna a WiFi
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("WiFi megszakadt, ujracsatlakozas mentes elott...");
+    // Itt használhatunk blokkoló hívást, mert külön taskban vagyunk
+    if (!tryConnect(WIFI_SSID_FALLBACK, WIFI_PASS_FALLBACK)) {
+      tryConnect(current_wifi_ssid, current_wifi_pass);
+    }
+  }
+
+  // Ha még mindig nincs WiFi kapcsolat (STA), felhős mentés kihagyva.
   if (WiFi.status() != WL_CONNECTED) {
     Serial.println("Nincs WiFi kapcsolat (STA), felhős mentés kihagyva.");
     cloudUploadStatus = "no_wifi";
@@ -2747,6 +2886,11 @@ void startMeasurement()
   remaining = COUNTER_FULL;
   dataPointCount = 0;
   smoothedRms = 0;
+  motorRms = 0;
+  smoothedMotorRms = 0;
+  currentRpm = 0;
+  smoothedRpm = 0;
+  currentPeakFreq = 0;
   totalWindows = 0;
   aboveRefWindows = 0;
   paused = false;
@@ -2811,6 +2955,8 @@ void updateIndicatorDisplay(float ratio)
 
 void updateMeasurement()
 {
+  if (!running || startTriggered) return;
+
   uint32_t rms = readMicRms100ms();
   
   // Ha a mintavétel alatt sípolás történt (pl. most állítottuk le/szüneteltettük),
@@ -3226,7 +3372,7 @@ void setup()
       prefs.putString("adminPass", ADMIN_PASS);
   }
   AP_SSID = prefs.getString("apSSID", "IMACnoise-S3");
-  AP_PASS = prefs.getString("apPass", "zajmeres123");
+  AP_PASS = prefs.getString("apPass", ""); // Alapértelmezésben üres (nyílt)
   if (AP_PASS == "zajmero123") {
       AP_PASS = "zajmeres123";
       prefs.putString("apPass", AP_PASS);
@@ -3249,8 +3395,7 @@ void setup()
   }
 
   // 3. WiFi hálózat indítása
-  Serial.println("WiFi AP inditasa...");
-  WiFi.setSleep(false);
+  Serial.println("WiFi hálózatok inicializálása...");
   setupAP();
 
   // mDNS indítása (http://imacnoise.local)
@@ -3263,7 +3408,11 @@ void setup()
 
   setupWebserver();
 
-  // 4. Hardver többi része
+  // 4. WiFi kliens csatlakozás (Hogy induláskor is próbálkozzon a felhő elérésével)
+  Serial.println("Csatlakozas a mentett WiFi-hez...");
+  connectWiFi();
+
+  // 5. Hardver többi része
   pinMode(PIN_BUZZER, OUTPUT);
   pinMode(PIN_BUTTON, INPUT_PULLUP);
   buzzerOff();
@@ -3282,6 +3431,7 @@ void loop()
 {
   dnsServer.processNextRequest();
   handleButton();
+  handleWifiAsync();
 
   // Ha új mérés indult, itt játsszuk le a blokkoló animációt és sípot.
   // Mivel running=true már be van állítva, a weboldal látja a váltást,
@@ -3290,10 +3440,18 @@ void loop()
     Serial.println("Loop: Inditasi animacio es sipolas...");
     showTenAlternatingBlocking();
     startBeep();
+    
+    // Rövid várakozás és sípolás utáni puffer-ürítés, hogy a síp hangja ne kerüljön a mérésbe
+    delay(100);
+    i2s_zero_dma_buffer(I2S_PORT);
+    
     measurementStartMs = millis();
+    totalWindows = 0; 
     startTriggered = false;
     Serial.println("Loop: Meres tenylegesen elindult.");
   }
+
+  updateMeasurement();
 
   // Periodikus diagnosztika: heap + WiFi allapot + (ha bekototted) tapfeszultseg.
   // Igy mereskor folyamatosan latszik a soros monitoron, esik-e a fesz.
