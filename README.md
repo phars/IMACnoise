@@ -7,11 +7,13 @@ Ez az eszköz egy ESP32-S3 alapú zajszint- és zajdózis-mérő, amely I2S mikr
 ### 7-szegmenses kijelző (74HC595 shift regiszterrel)
 | Vezeték | ESP32-S3 Pin | Megjegyzés |
 | :--- | :--- | :--- |
-| **SER** (Adat) | GPIO 35 | Shift regiszter adat bemenet |
-| **SRCLK** (Órajel) | GPIO 36 | Shift regiszter órajel |
-| **RCLK** (Latch) | GPIO 37 | Tároló regiszter órajel |
+| **SER** (Adat) | GPIO 16 | Shift regiszter adat bemenet (PSRAM kompatibilis) |
+| **SRCLK** (Órajel) | GPIO 17 | Shift regiszter órajel (PSRAM kompatibilis) |
+| **RCLK** (Latch) | GPIO 18 | Tároló regiszter órajel (PSRAM kompatibilis) |
 | **VCC** | 3.3V / 5V | Kijelzőtől függően |
 | **GND** | GND | Közös földelés |
+
+**Fontos:** Az ESP32-S3 8MB Octal PSRAM verziójánál a GPIO 35, 36 és 37 lábak belsőleg le vannak foglalva a memória-eléréshez (SPIIO6/7 és DQS vonalak). Ha ezeket használod a kijelzőhöz, a rendszer bizonytalanul fog működni, vibrálhat a kijelző vagy lefagyhat a chip. Mindig a **16, 17, 18** lábakat használd!
 
 ### INMP441 I2S Mikrofon
 | Vezeték | ESP32-S3 Pin | Megjegyzés |

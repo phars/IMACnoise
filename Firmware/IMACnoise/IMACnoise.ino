@@ -12,6 +12,8 @@
 #include <ESPmDNS.h>
 #include <DNSServer.h>
 #include <math.h>
+#include <vector>
+#include "esp_wifi.h"
 
 // FFT konstansok és változók
 #define FFT_SIZE 1024
@@ -78,6 +80,15 @@ void computeFFT(int32_t* input_samples, int n) {
 }
 
 // --------------------
+// Függvény prototípusok
+// --------------------
+void startMeasurement();
+void stopMeasurement();
+void showH();
+void startBeep();
+void stopBeep();
+
+// --------------------
 // WiFi / Supabase
 // --------------------
 String AP_SSID = "IMACnoise-S3";
@@ -108,7 +119,8 @@ const int WINDOW_MS = 100;
 const int SAMPLES_PER_WINDOW = SAMPLE_RATE * WINDOW_MS / 1000;
 const float COUNTER_FULL = 10.0f;
 const int MAX_DATA_POINTS = 6000; // Megemelve 3000-ről a 8MB memória miatt
-uint16_t* rmsHistory = nullptr;
+uint32_t* rmsHistory = nullptr;
+float* freqHistory = nullptr;
 uint8_t* remainingHistory = nullptr;
 int dataPointCount = 0;
 int32_t samples[SAMPLES_PER_WINDOW];
@@ -117,6 +129,7 @@ Preferences prefs;
 float smoothedRms = 0;
 float motorRms = 0;
 float smoothedMotorRms = 0;
+float currentPeakFreq = 0;
 String cloudUploadStatus = "idle"; // idle, pending, success, error, no_wifi
 bool running = false;
 bool paused = false;
@@ -130,6 +143,25 @@ unsigned long measurementStartMs = 0;
 uint32_t totalWindows = 0;
 uint32_t aboveRefWindows = 0;
 uint32_t resumeGraceWindows = 0; // Védelmi idő szüneteltetés után
+
+struct VisitorLog {
+    String ip;
+    String role;
+    unsigned long lastSeen;
+};
+std::vector<VisitorLog> visitors;
+
+void logVisit(String ip, String role) {
+    for (auto &v : visitors) {
+        if (v.ip == ip) {
+            v.role = role;
+            v.lastSeen = millis();
+            return;
+        }
+    }
+    if (visitors.size() >= 20) visitors.erase(visitors.begin());
+    visitors.push_back({ip, role, millis()});
+}
 
 // Zümmer állapotának biztonságos kezelése
 volatile int buzzerGlobalState = 0; // 0: OFF, 1: ON
@@ -257,6 +289,8 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             <div class="tab active" onclick="showTab('live')">Mérés</div>
             <div class="tab" onclick="showTab('spectrum')">Spektrum</div>
             <div class="tab" onclick="showTab('calibrate')">Kalibráció</div>
+            <div class="tab" onclick="showTab('doppler')">Sebesség</div>
+            <div class="tab" onclick="showTab('network')">Hálózat</div>
             <div class="tab" onclick="showTab('config')">Beállítások</div>
         </div>
 
@@ -346,6 +380,40 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 </div>
                 
                 <div id="train-status" style="text-align:center; margin-top:10px; font-weight:bold; height:20px; font-size: 0.9em; color:#00e676;">A gombok nyomva tartásával végezd el a méréseket.</div>
+            </div>
+        </div>
+        
+        <div id="doppler" class="content">
+            <div class="card">
+                <div class="stats">
+                    <div class="stat-item">Max Sebesség<br><span id="doppler-max-speed" class="stat-value">0 km/h</span></div>
+                    <div class="stat-item">Központi Freq<br><span id="doppler-center-freq" class="stat-value">0 Hz</span></div>
+                </div>
+                <canvas id="dopplerChart"></canvas>
+            </div>
+            <div class="card">
+                <h3 style="margin:0 0 10px 0; color:#2196F3; font-size: 1em;">Sebesség Kalkulátor</h3>
+                <div class="form-group">
+                    <label>Modell távolsága (m)</label>
+                    <input type="number" id="dop-dist" value="100" onchange="calculateDopplerSpeed()">
+                </div>
+                <div class="info">A legközelebbi pont (CPA) becsült távolsága.</div>
+            </div>
+        </div>
+
+        <div id="network" class="content">
+            <div class="card">
+                <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">WiFi Kliens (Internet)</h3>
+                <div id="sta-info" class="info" style="color:#eee; line-height:1.6;">-</div>
+            </div>
+            <div class="card">
+                <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Access Point (Saját hálózat)</h3>
+                <div id="ap-info" class="info" style="color:#eee; line-height:1.6;">-</div>
+                <div id="ap-clients" style="margin-top:10px; font-size:0.9em; color:#aaa;"></div>
+            </div>
+            <div class="card">
+                <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Legutóbbi látogatók</h3>
+                <div id="visitor-log" style="font-size:0.85em; color:#bbb;"></div>
             </div>
         </div>
 
@@ -447,7 +515,10 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     </div>
                     <div class="form-group">
                         <label>WiFi Hálózat (Kliens) SSID</label>
-                        <input type="text" name="wifi_ssid" id="f-wssid">
+                        <div style="display:flex; gap:5px;">
+                            <input type="text" name="wifi_ssid" id="f-wssid" list="wifi-list">
+                            <button type="button" onclick="scanWifi()" style="width:auto; padding:5px 10px; margin:0; font-size:0.8em; background:#2196F3; color:white;">Keresés</button>
+                        </div>
                     </div>
                     <div class="form-group">
                         <label>WiFi Hálózat (Kliens) Jelszó</label>
@@ -455,7 +526,10 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     </div>
                     <div class="form-group">
                         <label>WiFi Hotspot (Fallback) SSID</label>
-                        <input type="text" name="fallback_ssid" id="f-fssid">
+                        <div style="display:flex; gap:5px;">
+                            <input type="text" name="fallback_ssid" id="f-fssid" list="wifi-list">
+                            <button type="button" onclick="scanWifi()" style="width:auto; padding:5px 10px; margin:0; font-size:0.8em; background:#2196F3; color:white;">Keresés</button>
+                        </div>
                     </div>
                     <div class="form-group">
                         <label>WiFi Hotspot (Fallback) Jelszó</label>
@@ -473,6 +547,7 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                         <label>Eszköz Azonosító (Device ID)</label>
                         <input type="text" name="device_id" id="f-devid">
                     </div>
+                    <datalist id="wifi-list"></datalist>
                     <button type="button" class="btn btn-save" style="background: #f44336;" onclick="saveConfig()">Rendszermentés</button>
                 </form>
 
@@ -501,6 +576,29 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             if(id === 'config') fetchConfig();
         }
 
+        async function scanWifi() {
+            const btn = event.target;
+            const originalText = btn.innerText;
+            btn.innerText = "...";
+            btn.disabled = true;
+            try {
+                const response = await fetch('/api/scan');
+                const data = await response.json();
+                const list = document.getElementById('wifi-list');
+                list.innerHTML = "";
+                if (data.networks) {
+                    const unique = [...new Set(data.networks)];
+                    unique.forEach(ssid => {
+                        const opt = document.createElement('option');
+                        opt.value = ssid;
+                        list.appendChild(opt);
+                    });
+                }
+            } catch (e) { console.error(e); }
+            btn.innerText = originalText;
+            btn.disabled = false;
+        }
+
         let configData = { reference_rms: 30000, background_rms: 500, min_freq: 100, max_freq: 5000 };
 
         function drawChart(canvasId, data, remData, step) {
@@ -517,7 +615,13 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             const graphWidth = rect.width - padding.left - padding.right;
             const graphHeight = rect.height - padding.top - padding.bottom;
             if (!data || data.length < 2) return;
-            const maxRMS = Math.max(...data, configData.reference_rms * 1.1, 1000);
+            // maxRMS keresése ciklussal a stack overflow elkerülésére
+            let maxRMS = configData.reference_rms * 1.1;
+            if (maxRMS < 1000) maxRMS = 1000;
+            for (let i = 0; i < data.length; i++) {
+                if (data[i] > maxRMS) maxRMS = data[i];
+            }
+            
             const stepX = graphWidth / (data.length - 1);
             const getY = (v) => padding.top + graphHeight - (v * (graphHeight / maxRMS));
             const getX = (i) => padding.left + i * stepX;
@@ -525,18 +629,31 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             ctx.moveTo(padding.left, padding.top); ctx.lineTo(padding.left, padding.top + graphHeight);
             ctx.lineTo(padding.left + graphWidth, padding.top + graphHeight); ctx.stroke();
             ctx.fillStyle = '#888'; ctx.font = '10px sans-serif'; ctx.textAlign = 'right';
-            ctx.fillText(Math.round(maxRMS), padding.left - 5, padding.top + 5);
-            ctx.fillText('0', padding.left - 5, padding.top + graphHeight);
+            ctx.fillText(Math.round(maxRMS), padding.left - 5, padding.top + 5); ctx.fillText('0', padding.left - 5, padding.top + graphHeight);
             ctx.textAlign = 'center';
             const totalSec = (data.length * 100 * (step || 1)) / 1000; 
-            ctx.fillText('0s', padding.left, padding.top + graphHeight + 15);
-            ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
+            ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
             ctx.lineWidth = 1;
-            const refY = getY(configData.reference_rms);
-            ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 5]);
-            ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
+            
+            // 3-pontos kalibrációs vonalak rajzolása
+            if (configData.trained_points) {
+                configData.trained_points.forEach((p, i) => {
+                    if (p.rms > 0) {
+                        const py = getY(p.rms);
+                        ctx.strokeStyle = ['#00e676', '#ff9800', '#f44336'][i]; // Zöld (9.5), Narancs (6.0), Piros (3.0)
+                        ctx.setLineDash([2, 2]);
+                        ctx.beginPath(); ctx.moveTo(padding.left, py); ctx.lineTo(padding.left + graphWidth, py); ctx.stroke();
+                        ctx.fillStyle = ctx.strokeStyle; ctx.textAlign = 'left';
+                        ctx.fillText([9.5, 6, 3][i] + ' pt', padding.left + 5, py - 5);
+                    }
+                });
+            } else {
+                const refY = getY(configData.reference_rms);
+                ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 5]);
+                ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
+            }
             const bgY = getY(configData.background_rms);
-            ctx.strokeStyle = '#4caf50';
+            ctx.strokeStyle = '#4caf50'; ctx.setLineDash([5, 5]);
             ctx.beginPath(); ctx.moveTo(padding.left, bgY); ctx.lineTo(padding.left + graphWidth, bgY); ctx.stroke();
             ctx.setLineDash([]);
             ctx.strokeStyle = '#4169e1'; ctx.lineWidth = 2; ctx.beginPath();
@@ -565,14 +682,72 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 ctx.fillRect(i * barWidth, h - barHeight, Math.max(1, barWidth - 1), barHeight);
             });
             if (configData.min_freq && configData.max_freq) {
-                const minX = (configData.min_freq / 4000) * w, maxX = (configData.max_freq / 4000) * w;
+            // A spektrum 0-8000 Hz-et fed le (256 pont)
+            const minX = (configData.min_freq / 8000) * w, maxX = (configData.max_freq / 8000) * w;
                 ctx.fillStyle = 'rgba(0, 230, 118, 0.15)'; ctx.fillRect(minX, 0, maxX - minX, h);
                 ctx.strokeStyle = 'rgba(0, 230, 118, 0.5)'; ctx.setLineDash([5, 5]);
                 ctx.beginPath(); ctx.moveTo(minX, 0); ctx.lineTo(minX, h); ctx.stroke();
                 ctx.beginPath(); ctx.moveTo(maxX, 0); ctx.lineTo(maxX, h); ctx.stroke();
                 ctx.setLineDash([]);
             }
-            ctx.fillStyle = '#fff'; ctx.font = '10px Arial'; ctx.fillText('0 Hz', 5, 15); ctx.fillText('4000 Hz', w - 45, 15);
+            ctx.fillStyle = '#fff'; ctx.font = '10px Arial'; ctx.fillText('0 Hz', 5, 15); ctx.fillText('8000 Hz', w - 45, 15);
+        }
+
+        function drawFreqChart(canvasId, data, step) {
+            const canvas = document.getElementById(canvasId);
+            if (!canvas) return;
+            const ctx = canvas.getContext('2d');
+            const dpr = window.devicePixelRatio || 1;
+            const rect = canvas.getBoundingClientRect();
+            canvas.width = rect.width * dpr;
+            canvas.height = rect.height * dpr;
+            ctx.scale(dpr, dpr);
+            ctx.clearRect(0, 0, rect.width, rect.height);
+            const padding = { top: 20, right: 10, bottom: 30, left: 45 };
+            const graphWidth = rect.width - padding.left - padding.right;
+            const graphHeight = rect.height - padding.top - padding.bottom;
+            if (!data || data.length < 2) return;
+            let minF = 10000, maxF = 0;
+            for (let f of data) { if (f > 0) { if (f < minF) minF = f; if (f > maxF) maxF = f; } }
+            if (maxF === 0) { minF = 0; maxF = 1000; }
+            const range = (maxF - minF) * 1.5 || 100;
+            const baseF = minF - range * 0.2;
+            const stepX = graphWidth / (data.length - 1);
+            const getY = (v) => padding.top + graphHeight - ((v - baseF) * (graphHeight / range));
+            const getX = (i) => padding.left + i * stepX;
+            ctx.strokeStyle = '#333'; ctx.lineWidth = 1; ctx.beginPath();
+            ctx.moveTo(padding.left, padding.top); ctx.lineTo(padding.left, padding.top + graphHeight);
+            ctx.lineTo(padding.left + graphWidth, padding.top + graphHeight); ctx.stroke();
+            ctx.fillStyle = '#888'; ctx.font = '10px sans-serif'; ctx.textAlign = 'right';
+            ctx.fillText(Math.round(maxF) + 'Hz', padding.left - 5, padding.top + 5);
+            ctx.fillText(Math.round(minF) + 'Hz', padding.left - 5, padding.top + graphHeight);
+            ctx.strokeStyle = '#2196F3'; ctx.lineWidth = 2; ctx.beginPath();
+            let first = true;
+            data.forEach((v, i) => {
+                if (v > 0) {
+                    const x = getX(i); const y = getY(v);
+                    if (first) { ctx.moveTo(x, y); first = false; } else ctx.lineTo(x, y);
+                }
+            });
+            ctx.stroke();
+        }
+
+        let lastFreqData = [];
+        function calculateDopplerSpeed() {
+            if (!lastFreqData || lastFreqData.length < 10) return;
+            let maxDrop = 0; let fHigh = 0, fLow = 0;
+            for (let i = 5; i < lastFreqData.length - 5; i++) {
+                let high = lastFreqData[i-5], low = lastFreqData[i+5];
+                if (high > 0 && low > 0 && (high - low) > maxDrop) {
+                    maxDrop = high - low; fHigh = high; fLow = low;
+                }
+            }
+            if (maxDrop > 5) {
+                const vs = 343; // Hangsebesseg
+                const speedKMH = vs * (fHigh - fLow) / (fHigh + fLow) * 3.6;
+                document.getElementById('doppler-max-speed').innerText = speedKMH.toFixed(1) + " km/h";
+                document.getElementById('doppler-center-freq').innerText = Math.round((fHigh + fLow)/2) + " Hz";
+            }
         }
 
         async function fetchData() {
@@ -618,6 +793,11 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 }
                 if (data.curve) drawChart('rmsChart', data.curve, data.remaining_curve, data.step);
                 else drawChart('rmsChart', [], [], 1);
+                if (data.freq_curve) {
+                    lastFreqData = data.freq_curve;
+                    drawFreqChart('dopplerChart', data.freq_curve, data.step);
+                    if (data.status === "finished") calculateDopplerSpeed();
+                }
                 if (data.spectrum) drawSpectrum('spectrumChart', data.spectrum);
                 if (data.heap && document.getElementById('sys-heap')) {
                     document.getElementById('sys-heap').innerText = Math.round(data.heap / 1024);
@@ -736,7 +916,44 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 if (response.ok) alert('Beállítások elmentve!'); else alert('Hiba a mentés során!');
             } catch (e) { alert('Hiba: ' + e); }
         }
-        window.onload = () => { fetchConfig(); fetchData(); setInterval(fetchData, 1000); };
+        async function fetchStats() {
+            try {
+                const response = await fetch('/api/stats');
+                const data = await response.json();
+                if(document.getElementById('sta-info')) {
+                    const sta = data.sta;
+                    document.getElementById('sta-info').innerHTML = sta.connected ? 
+                        `SSID: ${sta.ssid}<br>IP: ${sta.ip}<br>Jelerősség: ${sta.rssi} dBm` : 
+                        "Nincs csatlakozva külső hálózathoz.";
+                }
+                if(document.getElementById('ap-info')) {
+                    const ap = data.ap;
+                    document.getElementById('ap-info').innerHTML = `SSID: ${ap.ssid}<br>IP: ${ap.ip}<br>Kliensek száma: ${ap.clients}`;
+                    let clientsHtml = "<b>Csatlakozott MAC címek:</b><br>";
+                    if(data.stations && data.stations.length > 0) {
+                        data.stations.forEach(mac => clientsHtml += mac + "<br>");
+                    } else { clientsHtml += "Nincs aktív kliens."; }
+                    document.getElementById('ap-clients').innerHTML = clientsHtml;
+                }
+                if(document.getElementById('visitor-log')) {
+                    let logHtml = "<table style='width:100%; border-collapse: collapse; margin-top:5px;'>";
+                    logHtml += "<tr style='border-bottom: 1px solid #333; color:#888;'><th align='left'>IP</th><th align='left'>Szerep</th><th align='right'>Mikor</th></tr>";
+                    data.visitors.forEach(v => {
+                        logHtml += `<tr style='border-bottom: 1px solid #222;'>
+                            <td style='padding:4px 0;'>${v.ip}</td>
+                            <td style='color:${v.role==="Admin"?"#00e676":"#2196F3"}'>${v.role}</td>
+                            <td align='right'>${v.ago} mp</td>
+                        </tr>`;
+                    });
+                    logHtml += "</table>";
+                    document.getElementById('visitor-log').innerHTML = logHtml;
+                }
+                if(data.heap && document.getElementById('sys-heap')) {
+                    document.getElementById('sys-heap').innerText = Math.round(data.heap / 1024);
+                }
+            } catch (e) { console.error(e); }
+        }
+        window.onload = () => { fetchConfig(); fetchData(); fetchStats(); setInterval(fetchData, 1000); setInterval(fetchStats, 5000); };
     </script>
 </body>
 </html>
@@ -757,7 +974,11 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         .score-display { text-align: center; margin: 20px 0; }
         .score-label { font-size: 1em; color: #aaa; margin-bottom: 5px; }
         .score-big { font-size: 5em; font-weight: bold; color: #ff9800; line-height: 1; }
-        .content { display: block; }
+        .tabs { display: flex; margin-bottom: 15px; border-bottom: 1px solid #333; }
+        .tab { flex: 1; padding: 10px; text-align: center; cursor: pointer; color: #888; border-bottom: 2px solid transparent; }
+        .tab.active { color: #00e676; border-bottom-color: #00e676; font-weight: bold; }
+        .content { display: none; }
+        .content.active { display: block; }
         canvas { width: 100%; height: 200px; background: #1a1a1a; border-radius: 5px; margin-top: 10px; }
         .btn { background: #00e676; color: black; border: none; padding: 12px; border-radius: 5px; cursor: pointer; width: 100%; font-size: 1em; font-weight: bold; margin-top: 10px; -webkit-user-select: none; -webkit-touch-callout: none; user-select: none; }
         .btn-stop { background: #f44336; color: #fff; }
@@ -770,7 +991,13 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     <div class="container">
         <h1>IMACnoise S3</h1>
         
-        <div id="live" class="content">
+        <div class="tabs">
+            <div class="tab active" onclick="showTab('live')">Mérés</div>
+            <div class="tab" onclick="showTab('doppler')">Sebesség</div>
+            <div class="tab" onclick="showTab('network')">Hálózat</div>
+        </div>
+        
+        <div id="live" class="content active">
             <div class="score-display">
                 <div class="score-label">AKTUÁLIS PONTSZÁM</div>
                 <div id="rem-val-big" class="score-big">-</div>
@@ -795,12 +1022,49 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 <button class="btn" onclick="ackMeasurement()" style="background:#2196F3;">VISSZA / ÚJ MÉRÉS</button>
             </div>
         </div>
+
+        <div id="doppler" class="content">
+            <div class="card">
+                <div class="stats">
+                    <div class="stat-item">Max Sebesség<br><span id="doppler-max-speed" class="stat-value">0 km/h</span></div>
+                    <div class="stat-item">Központi Freq<br><span id="doppler-center-freq" class="stat-value">0 Hz</span></div>
+                </div>
+                <canvas id="dopplerChart"></canvas>
+            </div>
+            <div class="info" style="margin-top:10px; text-align:center;">
+                A modell sebességének becslése a Doppler-hatás alapján.
+            </div>
+        </div>
+
+        <div id="network" class="content">
+            <div class="card">
+                <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">WiFi Kliens (Internet)</h3>
+                <div id="sta-info" class="info" style="color:#eee; line-height:1.6;">-</div>
+            </div>
+            <div class="card">
+                <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Access Point (Saját hálózat)</h3>
+                <div id="ap-info" class="info" style="color:#eee; line-height:1.6;">-</div>
+                <div id="ap-clients" style="margin-top:10px; font-size:0.9em; color:#aaa;"></div>
+            </div>
+            <div class="card">
+                <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Legutóbbi látogatók</h3>
+                <div id="visitor-log" style="font-size:0.85em; color:#bbb;"></div>
+            </div>
+        </div>
+
         <div style="text-align: center; margin-top: 30px; border-top: 1px solid #333; padding-top: 10px;">
             <a href="/admin" style="color: #444; text-decoration: none; font-size: 0.8em;">Adminisztrációs felület</a>
         </div>
     </div>
 
     <script>
+        function showTab(id) {
+            document.querySelectorAll('.content').forEach(c => c.classList.remove('active'));
+            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+            document.getElementById(id).classList.add('active');
+            if(event && event.target) event.target.classList.add('active');
+        }
+
         let configData = { reference_rms: 30000, background_rms: 500 };
 
         function drawChart(canvasId, data, remData, step) {
@@ -817,7 +1081,12 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             const graphWidth = rect.width - padding.left - padding.right;
             const graphHeight = rect.height - padding.top - padding.bottom;
             if (!data || data.length < 2) return;
-            const maxRMS = Math.max(...data, configData.reference_rms * 1.1, 1000);
+            // maxRMS keresése ciklussal a stack overflow elkerülésére
+            let maxRMS = configData.reference_rms * 1.1;
+            if (maxRMS < 1000) maxRMS = 1000;
+            for (let i = 0; i < data.length; i++) {
+                if (data[i] > maxRMS) maxRMS = data[i];
+            }
             const stepX = graphWidth / (data.length - 1);
             const getY = (v) => padding.top + graphHeight - (v * (graphHeight / maxRMS));
             const getX = (i) => padding.left + i * stepX;
@@ -830,11 +1099,26 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             const totalSec = (data.length * 100 * (step || 1)) / 1000; 
             ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
             ctx.lineWidth = 1;
-            const refY = getY(configData.reference_rms);
-            ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 5]);
-            ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
+            // 3-pontos kalibrációs vonalak rajzolása
+            if (configData.trained_points) {
+                configData.trained_points.forEach((p, i) => {
+                    if (p.rms > 0) {
+                        const py = getY(p.rms);
+                        ctx.strokeStyle = ['#00e676', '#ff9800', '#f44336'][i]; // Zöld (9.5), Narancs (6.0), Piros (3.0)
+                        ctx.setLineDash([2, 2]);
+                        ctx.beginPath(); ctx.moveTo(padding.left, py); ctx.lineTo(padding.left + graphWidth, py); ctx.stroke();
+                        ctx.fillStyle = ctx.strokeStyle; ctx.textAlign = 'left';
+                        ctx.fillText([9.5, 6, 3][i] + ' pt', padding.left + 5, py - 5);
+                    }
+                });
+            } else {
+                const refY = getY(configData.reference_rms);
+                ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 5]);
+                ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
+            }
             const bgY = getY(configData.background_rms);
-            ctx.strokeStyle = '#4caf50'; ctx.beginPath(); ctx.moveTo(padding.left, bgY); ctx.lineTo(padding.left + graphWidth, bgY); ctx.stroke();
+            ctx.strokeStyle = '#4caf50'; ctx.setLineDash([5, 5]);
+            ctx.beginPath(); ctx.moveTo(padding.left, bgY); ctx.lineTo(padding.left + graphWidth, bgY); ctx.stroke();
             ctx.setLineDash([]);
             ctx.strokeStyle = '#4169e1'; ctx.lineWidth = 2; ctx.beginPath();
             data.forEach((v, i) => { const x = getX(i); const y = getY(v); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
@@ -843,6 +1127,63 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 ctx.strokeStyle = '#ff9800'; ctx.setLineDash([3, 3]); ctx.beginPath();
                 remData.forEach((v, i) => { const x = getX(i); const y = padding.top + graphHeight - (v * (graphHeight / 10)); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
                 ctx.stroke(); ctx.setLineDash([]);
+            }
+        }
+
+        function drawFreqChart(canvasId, data, step) {
+            const canvas = document.getElementById(canvasId);
+            if (!canvas) return;
+            const ctx = canvas.getContext('2d');
+            const dpr = window.devicePixelRatio || 1;
+            const rect = canvas.getBoundingClientRect();
+            canvas.width = rect.width * dpr;
+            canvas.height = rect.height * dpr;
+            ctx.scale(dpr, dpr);
+            ctx.clearRect(0, 0, rect.width, rect.height);
+            const padding = { top: 20, right: 10, bottom: 30, left: 45 };
+            const graphWidth = rect.width - padding.left - padding.right;
+            const graphHeight = rect.height - padding.top - padding.bottom;
+            if (!data || data.length < 2) return;
+            let minF = 10000, maxF = 0;
+            for (let f of data) { if (f > 0) { if (f < minF) minF = f; if (f > maxF) maxF = f; } }
+            if (maxF === 0) { minF = 0; maxF = 1000; }
+            const range = (maxF - minF) * 1.5 || 100;
+            const baseF = minF - range * 0.2;
+            const stepX = graphWidth / (data.length - 1);
+            const getY = (v) => padding.top + graphHeight - ((v - baseF) * (graphHeight / range));
+            const getX = (i) => padding.left + i * stepX;
+            ctx.strokeStyle = '#333'; ctx.lineWidth = 1; ctx.beginPath();
+            ctx.moveTo(padding.left, padding.top); ctx.lineTo(padding.left, padding.top + graphHeight);
+            ctx.lineTo(padding.left + graphWidth, padding.top + graphHeight); ctx.stroke();
+            ctx.fillStyle = '#888'; ctx.font = '10px sans-serif'; ctx.textAlign = 'right';
+            ctx.fillText(Math.round(maxF) + 'Hz', padding.left - 5, padding.top + 5);
+            ctx.fillText(Math.round(minF) + 'Hz', padding.left - 5, padding.top + graphHeight);
+            ctx.strokeStyle = '#2196F3'; ctx.lineWidth = 2; ctx.beginPath();
+            let first = true;
+            data.forEach((v, i) => {
+                if (v > 0) {
+                    const x = getX(i); const y = getY(v);
+                    if (first) { ctx.moveTo(x, y); first = false; } else ctx.lineTo(x, y);
+                }
+            });
+            ctx.stroke();
+        }
+
+        let lastFreqData = [];
+        function calculateDopplerSpeed() {
+            if (!lastFreqData || lastFreqData.length < 10) return;
+            let maxDrop = 0; let fHigh = 0, fLow = 0;
+            for (let i = 5; i < lastFreqData.length - 5; i++) {
+                let high = lastFreqData[i-5], low = lastFreqData[i+5];
+                if (high > 0 && low > 0 && (high - low) > maxDrop) {
+                    maxDrop = high - low; fHigh = high; fLow = low;
+                }
+            }
+            if (maxDrop > 5) {
+                const vs = 343; // Hangsebesseg
+                const speedKMH = vs * (fHigh - fLow) / (fHigh + fLow) * 3.6;
+                document.getElementById('doppler-max-speed').innerText = speedKMH.toFixed(1) + " km/h";
+                document.getElementById('doppler-center-freq').innerText = Math.round((fHigh + fLow)/2) + " Hz";
             }
         }
 
@@ -880,6 +1221,11 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     document.getElementById('controls-idle').style.display = 'block'; document.getElementById('controls-running').style.display = 'none'; document.getElementById('controls-finished').style.display = 'none';
                 }
                 if (data.curve) drawChart('rmsChart', data.curve, data.remaining_curve, data.step);
+                if (data.freq_curve) {
+                    lastFreqData = data.freq_curve;
+                    drawFreqChart('dopplerChart', data.freq_curve, data.step);
+                    if (data.status === "finished") calculateDopplerSpeed();
+                }
                 
                 const cloudStatus = data.cloud_status || "idle";
                 const cloudMsg = document.getElementById('cloud-status-msg');
@@ -912,6 +1258,41 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         async function ackMeasurement() { try { await fetch('/api/ack', { method: 'POST' }); setTimeout(fetchData, 500); } catch (e) { console.error(e); } }
         async function pauseMeasurement() { try { await fetch('/api/pause', { method: 'POST' }); fetchData(); } catch (e) { console.error(e); } }
         
+        async function fetchStats() {
+            try {
+                const response = await fetch('/api/stats');
+                const data = await response.json();
+                if(document.getElementById('sta-info')) {
+                    const sta = data.sta;
+                    document.getElementById('sta-info').innerHTML = sta.connected ? 
+                        `SSID: ${sta.ssid}<br>IP: ${sta.ip}<br>Jelerősség: ${sta.rssi} dBm` : 
+                        "Nincs csatlakozva külső hálózathoz.";
+                }
+                if(document.getElementById('ap-info')) {
+                    const ap = data.ap;
+                    document.getElementById('ap-info').innerHTML = `SSID: ${ap.ssid}<br>IP: ${ap.ip}<br>Kliensek száma: ${ap.clients}`;
+                    let clientsHtml = "<b>Csatlakozott MAC címek:</b><br>";
+                    if(data.stations && data.stations.length > 0) {
+                        data.stations.forEach(mac => clientsHtml += mac + "<br>");
+                    } else { clientsHtml += "Nincs aktív kliens."; }
+                    document.getElementById('ap-clients').innerHTML = clientsHtml;
+                }
+                if(document.getElementById('visitor-log')) {
+                    let logHtml = "<table style='width:100%; border-collapse: collapse; margin-top:5px;'>";
+                    logHtml += "<tr style='border-bottom: 1px solid #333; color:#888;'><th align='left'>IP</th><th align='left'>Szerep</th><th align='right'>Mikor</th></tr>";
+                    data.visitors.forEach(v => {
+                        logHtml += `<tr style='border-bottom: 1px solid #222;'>
+                            <td style='padding:4px 0;'>${v.ip}</td>
+                            <td style='color:${v.role==="Admin"?"#00e676":"#2196F3"}'>${v.role}</td>
+                            <td align='right'>${v.ago} mp</td>
+                        </tr>`;
+                    });
+                    logHtml += "</table>";
+                    document.getElementById('visitor-log').innerHTML = logHtml;
+                }
+            } catch (e) { console.error(e); }
+        }
+
         async function fetchConfig() {
             try {
                 const response = await fetch('/api/config');
@@ -919,7 +1300,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 configData = c;
             } catch (e) { console.error(e); }
         }
-        window.onload = () => { fetchConfig(); fetchData(); setInterval(fetchData, 1000); };
+        window.onload = () => { fetchConfig(); fetchData(); fetchStats(); setInterval(fetchData, 1000); setInterval(fetchStats, 5000); };
     </script>
 </body>
 </html>
@@ -979,6 +1360,7 @@ void setupWebserver() {
   });
 
   server.on("/", HTTP_GET, [](AsyncWebServerRequest *request){
+    logVisit(request->client()->remoteIP().toString(), "User");
     AsyncWebServerResponse *response = request->beginResponse_P(200, "text/html", INDEX_HTML);
     request->send(response);
   });
@@ -986,6 +1368,7 @@ void setupWebserver() {
   server.on("/admin", HTTP_GET, [](AsyncWebServerRequest *request){
     // Form alapú vagy paraméteres belépés (200 OK), hogy ne triggerelje a CNA-t
     if (request->hasParam("p") && request->getParam("p")->value() == ADMIN_PASS) {
+        logVisit(request->client()->remoteIP().toString(), "Admin");
         AsyncWebServerResponse *response = request->beginResponse_P(200, "text/html", ADMIN_HTML);
         request->send(response);
     } else {
@@ -1025,9 +1408,49 @@ void setupWebserver() {
     }
   });
 
+  server.on("/api/stats", HTTP_GET, [](AsyncWebServerRequest *request){
+    DynamicJsonDocument doc(4096);
+    doc["uptime"] = millis() / 1000;
+    doc["heap"] = ESP.getFreeHeap();
+    
+    JsonObject sta = doc.createNestedObject("sta");
+    sta["connected"] = (WiFi.status() == WL_CONNECTED);
+    sta["ssid"] = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : "Nincs";
+    sta["ip"] = WiFi.localIP().toString();
+    sta["rssi"] = WiFi.RSSI();
+    
+    JsonObject ap = doc.createNestedObject("ap");
+    ap["ssid"] = AP_SSID;
+    ap["ip"] = WiFi.softAPIP().toString();
+    ap["clients"] = WiFi.softAPgetStationNum();
+    
+    JsonArray stations = doc.createNestedArray("stations");
+    wifi_sta_list_t stationList;
+    esp_wifi_ap_get_sta_list(&stationList);
+    for (int i = 0; i < stationList.num; i++) {
+        char macStr[18];
+        snprintf(macStr, sizeof(macStr), "%02x:%02x:%02x:%02x:%02x:%02x", 
+                 stationList.sta[i].mac[0], stationList.sta[i].mac[1], stationList.sta[i].mac[2],
+                 stationList.sta[i].mac[3], stationList.sta[i].mac[4], stationList.sta[i].mac[5]);
+        stations.add(macStr);
+    }
+    
+    JsonArray logs = doc.createNestedArray("visitors");
+    for (int i = (int)visitors.size() - 1; i >= 0; i--) {
+        JsonObject v = logs.createNestedObject();
+        v["ip"] = visitors[i].ip;
+        v["role"] = visitors[i].role;
+        v["ago"] = (millis() - visitors[i].lastSeen) / 1000;
+    }
+    
+    String out;
+    serializeJson(doc, out);
+    request->send(200, "application/json", out);
+  });
+
   server.on("/api/data", HTTP_GET, [](AsyncWebServerRequest *request){
-    // 32KB elég a downsampled görbéknek és a spektrumnak
-    DynamicJsonDocument doc(32 * 1024); 
+    // 48KB eleg a downsampled gorbeknek es a spektrumnak
+    DynamicJsonDocument doc(48 * 1024); 
     doc["avg_rms"] = (uint32_t)smoothedRms;
     doc["motor_rms"] = (uint32_t)smoothedMotorRms;
     doc["rpm"] = (uint32_t)smoothedRpm;
@@ -1065,9 +1488,9 @@ void setupWebserver() {
     if (estScore < 0) estScore = 0;
     doc["estimated_score"] = estScore;
 
-    // Hozzáadjuk a spektrum adatokat (0-4000 Hz)
+    // Hozzáadjuk a spektrum adatokat (0-8000 Hz)
     JsonArray spec = doc.createNestedArray("spectrum");
-    for (int i = 0; i < 256; i++) {
+    for (int i = 0; i < 512; i++) {
         spec.add(spectrum_data[i]);
     }
 
@@ -1081,6 +1504,10 @@ void setupWebserver() {
       JsonArray rem = doc.createNestedArray("remaining_curve");
       for (int i = 0; i < dataPointCount; i += step) {
         rem.add(remainingHistory[i] / 10.0f);
+      }
+      JsonArray freq = doc.createNestedArray("freq_curve");
+      for (int i = 0; i < dataPointCount; i += step) {
+        freq.add(freqHistory[i]);
       }
       doc["step"] = step;
     }
@@ -1315,18 +1742,54 @@ void setupWebserver() {
     if (running) {
       paused = !paused;
       if (paused) {
-        // Adjunk egy kis időt (50ms), hogy a mérés utolsó ablaka lefusson sípolás nélkül
         delay(50);
         stopBeep();
       }
       else {
         startBeep();
-        resumeGraceWindows = 10; // 1 mp védelem resume után
+        resumeGraceWindows = 10;
       }
       request->send(200, "application/json", "{\"status\":\"ok\", \"paused\":" + String(paused ? "true" : "false") + "}");
     } else {
       request->send(400, "application/json", "{\"status\":\"error\", \"message\":\"Not running\"}");
     }
+  });
+
+  server.on("/api/pause_on", HTTP_POST, [](AsyncWebServerRequest *request){
+    if (running && !paused) {
+      paused = true;
+      delay(50);
+      stopBeep();
+      request->send(200, "application/json", "{\"status\":\"ok\", \"paused\":true}");
+    } else {
+      request->send(200, "application/json", "{\"status\":\"no_change\"}");
+    }
+  });
+
+  server.on("/api/pause_off", HTTP_POST, [](AsyncWebServerRequest *request){
+    if (running && paused) {
+      paused = false;
+      startBeep();
+      resumeGraceWindows = 10;
+      request->send(200, "application/json", "{\"status\":\"ok\", \"paused\":false}");
+    } else {
+      request->send(200, "application/json", "{\"status\":\"no_change\"}");
+    }
+  });
+
+  server.on("/api/scan", HTTP_GET, [](AsyncWebServerRequest *request){
+    int n = WiFi.scanNetworks(false, false, false, 80);
+    DynamicJsonDocument doc(4096);
+    JsonArray nets = doc.createNestedArray("networks");
+    if (n > 0) {
+      for (int i = 0; i < n; ++i) {
+        nets.add(WiFi.SSID(i));
+      }
+    }
+    String out;
+    serializeJson(doc, out);
+    request->send(200, "application/json", out);
+    WiFi.scanDelete();
   });
 
   server.on("/api/config", HTTP_GET, [](AsyncWebServerRequest *request){
@@ -2208,7 +2671,12 @@ uint32_t readMicRms100ms()
   if (rpmDetectionMode > 0) {
       float maxMag = 0;
       int maxIdx = -1;
-      for (int i = minBin; i < maxBin; i++) {
+      // RPM keresési tartomány korlátozása (pl. max 800 Hz) a felharmonikusok elkerülése érdekében
+      int rpmMaxBin = (int)(800.0f / binWidth);
+      if (rpmMaxBin > maxBin) rpmMaxBin = maxBin;
+      if (rpmMaxBin < minBin + 2) rpmMaxBin = minBin + 2;
+
+      for (int i = minBin; i < rpmMaxBin; i++) {
           float mag = fft_re[i] * fft_re[i] + fft_im[i] * fft_im[i];
           if (mag > maxMag) {
               maxMag = mag;
@@ -2230,6 +2698,7 @@ uint32_t readMicRms100ms()
           }
 
           float peakFreq = peakIdx * binWidth;
+          currentPeakFreq = peakFreq;
           float rawRpm = 0;
           if (rpmDetectionMode == 1) { // Propeller alapú
               rawRpm = (peakFreq * 60.0f) / (float)propBlades;
@@ -2244,6 +2713,7 @@ uint32_t readMicRms100ms()
           if (smoothedRpm < 100.0f) smoothedRpm = currentRpm;
           else smoothedRpm = 0.8f * smoothedRpm + 0.2f * currentRpm;
       } else {
+          currentPeakFreq = 0;
           currentRpm = 0;
           smoothedRpm = 0.8f * smoothedRpm;
       }
@@ -2387,9 +2857,8 @@ void updateMeasurement()
   // Adat mentése a történetbe a grafikonhoz (SIMITOTT MOTOR ERTEKET MENTUNK)
   if (dataPointCount < MAX_DATA_POINTS)
   {
-    uint32_t sRms = (uint32_t)smoothedMotorRms;
-    // BIZTONSÁGI JAVÍTÁS: Nem vágjuk 0-ra a Noise Limit alatt sem
-    rmsHistory[dataPointCount] = (sRms > 65535) ? 65535 : (uint16_t)sRms;
+    rmsHistory[dataPointCount] = (uint32_t)smoothedMotorRms;
+    freqHistory[dataPointCount] = currentPeakFreq;
 
     float r = remaining;
     if (r < 0) r = 0;
@@ -2721,10 +3190,12 @@ void setup()
 
   // 2. Memória és fájlrendszer (ez lassú lehet, de jobb az elején túl lenni rajta)
   Serial.println("Memoria inicializalasa...");
-  rmsHistory = (uint16_t*)ps_malloc(MAX_DATA_POINTS * sizeof(uint16_t));
-  if (!rmsHistory) {
+  rmsHistory = (uint32_t*)ps_malloc(MAX_DATA_POINTS * sizeof(uint32_t));
+  freqHistory = (float*)ps_malloc(MAX_DATA_POINTS * sizeof(float));
+  if (!rmsHistory || !freqHistory) {
     Serial.println("PSRAM nem elerheto, SRAM hasznalata a gorbekhez.");
-    rmsHistory = (uint16_t*)malloc(MAX_DATA_POINTS * sizeof(uint16_t));
+    if (!rmsHistory) rmsHistory = (uint32_t*)malloc(MAX_DATA_POINTS * sizeof(uint32_t));
+    if (!freqHistory) freqHistory = (float*)malloc(MAX_DATA_POINTS * sizeof(float));
   } else {
     Serial.println("Gorbek a PSRAM-ban elhelyezve (8MB kihasznalva).");
   }
