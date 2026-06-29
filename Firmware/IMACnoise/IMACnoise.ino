@@ -189,6 +189,7 @@ uint8_t propBlades = 2;
 uint8_t rpmDetectionMode = 1;     // 0: OFF, 1: Propeller, 2: Motor (Robbanó)
 float currentRpm = 0;
 float smoothedRpm = 0;
+float maxObservedRpm = 0;
 
 // Tanítási (Training) változók a motorhang ujjlenyomatához
 bool trainingActive = false;
@@ -2620,7 +2621,7 @@ void sendDataToSupabase()
   json += "\"max_rms\":" + String(maxRms) + ",";
   json += "\"avg_rms\":" + String(avgRms) + ",";
   json += "\"final_remaining\":" + String(remaining, 2) + ",";
-  json += "\"max_rpm\":" + String((uint32_t)smoothedRpm) + ","; // Egyszerűség kedvéért az utolsó simított értéket küldjük
+  json += "\"max_rpm\":" + String((uint32_t)maxObservedRpm) + ","; // A mérés alatt elért legnagyobb simított RPM küldése
 
   bool isFallback = (WiFi.SSID() == WIFI_SSID_FALLBACK);
   json += "\"is_fallback\":" + String(isFallback ? "true" : "false") + ",";
@@ -2655,11 +2656,11 @@ void sendDataToSupabase()
     http.addHeader("apikey", SUPABASE_KEY);
     http.addHeader("Prefer", "return=minimal");
     int httpCode = http.POST(json);
-    if (httpCode > 0) {
+    if (httpCode >= 200 && httpCode <= 299) {
       Serial.printf("Supabase válasz: %d\n", httpCode);
       cloudUploadStatus = "success";
     } else {
-      Serial.printf("HTTP Hiba: %s\n", http.errorToString(httpCode).c_str());
+      Serial.printf("HTTP Hiba (%d): %s\n", httpCode, http.errorToString(httpCode).c_str());
       cloudUploadStatus = "error";
     }
     http.end();
@@ -2851,6 +2852,8 @@ uint32_t readMicRms100ms()
           currentRpm = rawRpm;
           if (smoothedRpm < 100.0f) smoothedRpm = currentRpm;
           else smoothedRpm = 0.8f * smoothedRpm + 0.2f * currentRpm;
+          
+          if (smoothedRpm > maxObservedRpm) maxObservedRpm = smoothedRpm;
       } else {
           currentPeakFreq = 0;
           currentRpm = 0;
@@ -2890,6 +2893,7 @@ void startMeasurement()
   smoothedMotorRms = 0;
   currentRpm = 0;
   smoothedRpm = 0;
+  maxObservedRpm = 0;
   currentPeakFreq = 0;
   totalWindows = 0;
   aboveRefWindows = 0;
@@ -3432,6 +3436,17 @@ void loop()
   dnsServer.processNextRequest();
   handleButton();
   handleWifiAsync();
+  
+  // Szüneteltetés alatt (paused) 2 másodpercenként egy nagyon rövid fütty
+  static unsigned long lastPauseBeepMs = 0;
+  if (running && paused) {
+    if (millis() - lastPauseBeepMs >= 2000) {
+      lastPauseBeepMs = millis();
+      beep(30); 
+    }
+  } else {
+    lastPauseBeepMs = millis();
+  }
 
   // Ha új mérés indult, itt játsszuk le a blokkoló animációt és sípot.
   // Mivel running=true már be van állítva, a weboldal látja a váltást,
