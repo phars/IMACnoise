@@ -4,16 +4,59 @@ Ez az eszköz egy ESP32-S3 alapú zajszint- és zajdózis-mérő, amely I2S mikr
 
 ## Hardver Bekötési Rajz (ESP32-S3)
 
-### 7-szegmenses kijelző (74HC595 shift regiszterrel)
-| Vezeték | ESP32-S3 Pin | Megjegyzés |
-| :--- | :--- | :--- |
-| **SER** (Adat) | GPIO 16 | Shift regiszter adat bemenet (Nálad ez a stabil) |
-| **SRCLK** (Órajel) | GPIO 17 | Shift regiszter órajel (Nálad ez a stabil) |
-| **RCLK** (Latch) | GPIO 18 | Tároló regiszter órajel (Nálad ez a stabil) |
-| **VCC** | 3.3V / 5V | Kijelzőtől függően |
-| **GND** | GND | Közös földelés |
+### 7-szegmenses kijelző (TPIC6B595 meghajtóval)
+| Vezeték (TPIC) | TPIC Láb (DIP/SOIC-20) | ESP32-S3 Pin | Kijelző Láb (SA40) | Megjegyzés |
+| :--- | :--- | :--- | :--- | :--- |
+| **SER IN** (Data) | **3. láb** | **GPIO 16** | - | Adat bemenet |
+| **SRCK** (Clock) | **13. láb** | **GPIO 17** | - | Shift regiszter órajel |
+| **RCK** (Latch) | **12. láb** | **GPIO 18** | - | Tároló regiszter órajel (Latch) |
+| **G** (Enable) | **9. láb** | **GND** | - | Fix alacsony szint (Kimenet engedélyezve) |
+| **SRCLR** (Clear) | **8. láb** | **3.3V** | - | Fix magas szint (Nincs törlés) |
+| **VCC** | **2. és 16. láb** | 3.3V / 5V | - | Logikai táp |
+| **GND** | **1, 18, 19, 20. láb** | GND | - | Közös földelés |
 
-**Fontos:** Bár bizonyos dokumentációk szerint az Octal PSRAM használhatja a GPIO 16-18 lábakat, a te hardvereden ezek bizonyultak működőképesnek a kijelzőhöz. Ha mégis fagyást vagy memóriahibát tapasztalsz, érdemes lehet a GPIO 7, 8, 21 lábakra átkötni a hardvert.
+**Figyelem:** Az ESP32-S3 egyes moduljain (pl. 8MB Octal PSRAM) a GPIO 16, 17 és 18 lábak belsőleg lefoglaltak lehetnek a memória-busz számára. 
+- Ha a kijelzőn véletlenszerű villogást tapasztalsz, vagy a chip újraindul, próbáld meg kikapcsolni a PSRAM-ot az Arduino IDE-ben (**Tools -> PSRAM -> Disabled**).
+- Ha a PSRAM-ra szükséged van, és a 16-18-as lábakon ütközés van, érdemes a kijelzőt szabad lábakra (pl. GPIO 10, 11, 14) átkötni.
+- **Megjegyzés:** Ha a bootloader logban `mode:DIO` feliratot látsz, akkor a 16, 17, 18 lábak valószínűleg szabadon használhatóak PSRAM mellett is.
+
+#### Szegmenskiosztás (Hova menjenek a chip kimenetei?)
+Az alábbi bekötéssel fog a szoftver és a kijelző pontosan együttműködni:
+
+| Chip kimenet | TPIC Láb | Kijelző szegmens | SA40 Láb | Szoftver Bit |
+| :--- | :--- | :--- | :--- | :--- |
+| **DRAIN 0** | 4. láb | **E** szegmens | 2. láb | bit 0 |
+| **DRAIN 1** | 5. láb | **D** szegmens | 3. láb | bit 1 |
+| **DRAIN 2** | 6. láb | **G** szegmens | 10. láb | bit 2 |
+| **DRAIN 3** | 7. láb | **F** szegmens | 9. láb | bit 3 |
+| **DRAIN 4** | 14. láb | **C** szegmens | 4. láb | bit 4 |
+| **DRAIN 5** | 15. láb | **DP** (Pont) | 5. láb | bit 5 |
+| **DRAIN 6** | 16. láb | **B** szegmens | 6. láb | bit 6 |
+| **DRAIN 7** | 17. láb | **A** szegmens | 7. láb | bit 7 |
+
+**Fontos:** Elnézést kérek, a korábbi (javítottnak szánt) leírásban felcseréltem az 5-ös és a 9-es lábat! A **9. láb a földelés (G)**, és az **5. láb a C szegmens**. Kérlek, állítsd vissza a bekötést a fenti táblázat szerint!
+
+## Hardver Verziók Kezelése
+A firmware támogatja a régi és az új típusú kijelző-bekötést is. A váltáshoz a kód elején található `HW_VERSION` makrót kell átírnod:
+- **`#define HW_VERSION 1`**: Régi hardver (V1)
+- **`#define HW_VERSION 2`**: Új hardver (V2 - EDGFC.BA sorrend)
+
+A beállítás érvényes a fő firmware-re (`IMACnoise.ino`) és a diagnosztikai programra is. 
+
+### Indítási Önteszt (Fő firmware)
+Az `IMACnoise.ino` induláskor a következőket végzi:
+1. Kiírja a soros portra a hardver verziót és a memória állapotát.
+2. **Szám-teszt:** Sorrendben megjeleníti a számokat (1-0), hogy ellenőrizhesd a kijelzőt. (Ez a funkció az `ENABLE_DISPLAY_TEST 1` beállítással kapcsolható ki/be a kód elején).
+3. A teszt után beáll a normál alaphelyzetbe ("H" betű).
+
+### Diagnosztikai Firmware
+Ha bizonytalan vagy a bekötésekben, használd a `Firmware/DiagnosticHelper/DiagnosticHelper.ino` kódot. 
+Ez egy minimalista szoftver, ami csak a `segment_helper.py` konzollal kommunikál, és lehetővé teszi:
+- **Szám-teszt induláskor:** Induláskor sorrendben megjeleníti a számokat (1, 2, 3, 4, 5, 6, 7, 8, 9, 0) 2 másodpercre.
+- Minden egyes GPIO láb kézi vezérlését (`pin 16 1`, `pin 16 0`)
+- A kijelző szegmenseinek egyenkénti tesztelését (`bit 0`, `bit 1`...)
+- A bekötési térkép automatikus felderítését (`meres` parancs)
+- PSRAM típusának azonosítását az induláskor.
 
 ### INMP441 I2S Mikrofon
 | Vezeték | ESP32-S3 Pin | Megjegyzés |
@@ -52,14 +95,14 @@ Ha a soros monitoron `mode:DIO` vagy `mode:DOUT` feliratot látsz, de a gép fol
 ### Szegmenskiosztás (Bemért táblázat)
 A kijelző bit-sorrendje az egyedi bekötés alapján:
 ```cpp
-#define SEG_A (1 << 3)
-#define SEG_B (1 << 2)
-#define SEG_C (1 << 1)
-#define SEG_D (1 << 4)
-#define SEG_E (1 << 5)
-#define SEG_F (1 << 7)
-#define SEG_G (1 << 6)
-#define SEG_DP (1 << 0)
+#define SEG_E  (1 << 0)
+#define SEG_D  (1 << 1)
+#define SEG_G  (1 << 2)
+#define SEG_F  (1 << 3)
+#define SEG_C  (1 << 4)
+#define SEG_DP (1 << 5)
+#define SEG_B  (1 << 6)
+#define SEG_A  (1 << 7)
 ```
 
 ## Mobil elérés és Web App
@@ -80,11 +123,53 @@ Ha bárhonnan (mobilnetről is) látni akarod:
 3. Kattints a **"New app"** gombra, válaszd ki a tárhelyedet, és a `web_app.py`-t.
 4. A **Deploy!** gomb után kapsz egy linket, amit elmenthetsz a telefonodon.
 
+### Adatbázis (Supabase) Szinkronizáció
+A készülék kétirányú szinkronizációt végez a felhővel:
+1. **Induláskor:** Lekéri az aktuális beállításokat a `device_config` táblából.
+2. **Tanítás vagy Mentés után:** Azonnal feltölti az új paramétereket a felhőbe.
+
+**Fontos:** Ha a felhőben nem látod az új mezőket, futtasd le az alábbi SQL parancsot a Supabase SQL Editorában:
+```sql
+ALTER TABLE device_config 
+ADD COLUMN IF NOT EXISTS trained_rms_0 NUMERIC,
+ADD COLUMN IF NOT EXISTS trained_rms_1 NUMERIC,
+ADD COLUMN IF NOT EXISTS trained_rms_2 NUMERIC,
+ADD COLUMN IF NOT EXISTS trained_min_freq_0 INTEGER,
+ADD COLUMN IF NOT EXISTS trained_max_freq_0 INTEGER,
+ADD COLUMN IF NOT EXISTS trained_min_freq_1 INTEGER,
+ADD COLUMN IF NOT EXISTS trained_max_freq_1 INTEGER,
+ADD COLUMN IF NOT EXISTS trained_min_freq_2 INTEGER,
+ADD COLUMN IF NOT EXISTS trained_max_freq_2 INTEGER,
+ADD COLUMN IF NOT EXISTS min_freq INTEGER,
+ADD COLUMN IF NOT EXISTS max_freq INTEGER,
+ADD COLUMN IF NOT EXISTS engine_cylinders INTEGER,
+ADD COLUMN IF NOT EXISTS engine_strokes INTEGER,
+ADD COLUMN IF NOT EXISTS prop_blades INTEGER,
+ADD COLUMN IF NOT EXISTS rpm_mode INTEGER,
+ADD COLUMN IF NOT EXISTS ap_ssid TEXT,
+ADD COLUMN IF NOT EXISTS ap_pass TEXT,
+ADD COLUMN IF NOT EXISTS admin_pass TEXT,
+ADD COLUMN IF NOT EXISTS fallback_ssid TEXT,
+ADD COLUMN IF NOT EXISTS fallback_pass TEXT,
+ADD COLUMN IF NOT EXISTS wifi_ssid TEXT,
+ADD COLUMN IF NOT EXISTS wifi_pass TEXT,
+ADD COLUMN IF NOT EXISTS auto_pause_enabled BOOLEAN,
+ADD COLUMN IF NOT EXISTS auto_pause_sensitivity NUMERIC,
+ADD COLUMN IF NOT EXISTS trained_fingerprint TEXT;
+```
+
 ---
 
 ## Kezelés és Funkciók
-- **Rövid gombnyomás:** Mérés indítása, szüneteltetése vagy leállítása (állapottól függően).
-- **Hosszú gombnyomás (3 mp):** Mérés kényszerített leállítása.
+- **Rövid gombnyomás:** Mérés indítása, szüneteltetése vagy leállítása (állapottól függően, ha a fizikai gomb engedélyezve van az Admin felületen).
+- **Hosszú gombnyomás (3 mp):** Mérés kényszerített leállítása. (A korábbi kétpontos kalibráció funkció eltávolításra került).
+- **Fizikai Gomb Konfiguráció:** Az Admin felületen ki/be kapcsolható a fizikai nyomógomb (GPIO 13). Ha nincs bekötve gomb, kikapcsolt állapotban tartva elkerülhető a lebegő láb miatti fantom-gombnyomás és a véletlen szüneteltetés/sípolás. Vezérlés ilyenkor a webes felületről vagy ESP-NOW távirányítóról lehetséges.
+- **ESP-NOW Távirányító Konfiguráció:** Az Admin felületen ki/be kapcsolható az ESP-NOW távirányító fogadása. Kikapcsolva tartva a készülék csak a webes felület parancsaira reagál, kiszűrve a levegőből érkező téves szüneteltetéseket.
+- **Állítható Zümmer Hangerő:** Az Admin felületen 0% (néma) és 100% (maximális) között szabadon szabályozható a sípolás hangereje, ami NVS memóriában elmentve újraindítás után is megmarad.
+- **Dual-Mode LED Kijelző Üzemmód:** Az Admin felületen a `Dual Mode LED Display (Score & Live Noise Level)` kapcsolóval szabályozható a fizikai 7-szegmenses LED kijelző: bekapcsolva ciklikusan váltogat a hátralévő pontszám és a pillanatnyi zajszint skálája között, kikapcsolva folyamatosan csak a hátralévő pontszámot mutatja.
+- **Élő Zajszintmérő Sáv (Live Noise Meter):** A webes mérési felületen a diagram jobb oldalán egy dedikált függőleges élő szintmérő sáv jelenik meg, amely valós időben, simán animálva mutatja a pillanatnyi motor RMS szintet, a referenciához viszonyított kitöltést és a színes állapotjelzést (zöld-sárga-narancs-piros).
+- **Részletes Szüneteltetési Diagnosztika:** Ha a mérés szünetel, a webes felület pontosan kiírja a szüneteltetés okát (pl. `PAUSED (Auto-Pause: idegen hang)`, `PAUSED (Sudden Noise)`, `PAUSED (Remote Controller)`, `PAUSED (Web Interface)`).
+- **Intelligens Auto-Pause:** Ha be van kapcsolva, a rendszer minden mérés első 8 másodpercében automatikusan "megtanulja" az aktuális modell hang-ujjlenyomatát. A mérés hátralévő részében ezt használja referenciaként. Ha idegen modell motorzaja hallatszik be (ami eltér az indításkor rögzített mintától), a rendszer automatikusan szünetelteti a folyamatot. Ez a funkció kizárólag a mérés elején rögzített minta alapján működik, a korábbi kalibrációs adatoktól (9.5, 6, 3) teljesen független. Az érzékenység az Admin felületen állítható.
 - **Dupla gombnyomás:** Statisztika (túllépési százalék) megjelenítése a mérés után.
 - **WiFi / Supabase:** Automatikus adatfeltöltés a mérés végén a felhőbe. A konfiguráció is szinkronizálódik a felhővel.
 
@@ -93,14 +178,16 @@ Az adminisztrációs felület a `http://192.168.4.1/admin` címen érhető el. I
 - **Hárompontos tanítás:** A motor hangjának „megtanítása” három különböző munkaponton (alapjárat, közepes gáz, teljes gáz).
 - **Rendszer Paraméterek:** Módosítható az admin jelszó, az eszköz saját WiFi (AP) neve és jelszava (ha jelszavas védelmet szeretnél), valamint a felhőalapú mentés (Supabase) adatai.
 - **Fordulatszám (RPM) mérés:** Beállítható a motor típusa (hengerek száma, ütem, légcsavar tollak) a pontos RPM kijelzéshez.
+- **Felhő és Hálózati Diagnosztika:** A Network fülön részletes diagnosztika látható a Supabase feltöltési kísérletekről (cél URL, feloldott szerver IP-cím, HTTP státuszkód, pontos hibaüzenet, szerver válasza, adatcsomag mérete), valamint található egy "Test Cloud Connection" gomb a felhőkapcsolat azonnali ellenőrzéséhez.
 
 ## Kalibráció és Pontszámítás
 A rendszer egy intelligens, szakaszonkénti log-log interpolációs modellt (görbe alapú mérést) használ a pontszámításhoz.
 
-### Paraméterek szerepe
-- **Alapzaj Limit (backgroundRms):** Ez az a küszöbszint, ami alatt a mérés "csendesnek" minősül. A rendszer levonja ezt az értéket a mért motorzajból, így az e feletti "effektív" hangerő számít.
-- **Referencia RMS (referenceRms):** Alapértelmezett viszonyítási pont (ha nincs tanítva a rendszer).
-- **Váltószám (exchangeRate):** Alapértelmezett "szigorúság" (ha nincs tanítva a rendszer).
+### Paraméterek kezelése
+- **Automatikus beállítás:** A `referenceRms` és `backgroundRms` paraméterek manuális módosítása megszűnt a felületeken. Ezeket az értékeket a rendszer belsőleg kezeli, illetve az intelligens tanítás során automatikusan frissíti.
+- **Alapzaj Limit (backgroundRms):** Ez az a küszöbszint, ami alatt a mérés "csendesnek" minősül. (Alapértelmezett: 500).
+- **Referencia RMS (referenceRms):** Alapértelmezett viszonyítási pont (tanítás hiányában használt fallback).
+- **Váltószám (exchangeRate):** Meghatározza a pontlevonás szigorúságát. Tanítás esetén a rendszer a görbéből számolja ki.
 
 ### Görbe alapú mérés (Intelligens Tanítás)
 Ha legalább két pontot megtanítasz (pl. Alapjárat és Teljes gáz), a gép eldobja a fix paramétereket és egy egyedi **karaktergörbét** készít:

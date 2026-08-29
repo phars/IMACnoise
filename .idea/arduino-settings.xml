@@ -1,8 +1,9 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <project version="4">
   <component name="ArduinoSettingsState">
-    <option name="comPort" value="COM4" />
-    <option name="serialPort" value="COM4" />
+    <option name="arduinoCliPath" value="C:\Users\palha\AppData\Local/Programs/Arduino IDE/resources/app/lib/backend/resources/arduino-cli.exe" />
+    <option name="comPort" value="COM7" />
+    <option name="serialPort" value="COM7" />
     <option name="activeBackend" value="arduino-cli" />
   </component>
 </project>

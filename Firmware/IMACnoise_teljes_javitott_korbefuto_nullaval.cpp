@@ -852,7 +852,7 @@ void stopMeasurement()
 
 void updateMeasurement()
 {
-  uint32_t rms = readMicRms100ms();
+  uint32_t rms = readMicRms100ms(92
 
   totalWindows++;
   if (rms > referenceRms)

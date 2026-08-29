@@ -1,21 +1,27 @@
 import serial
 import serial.tools.list_ports
 import time
+import threading
 
 # --------------------------------------------------------------------------
-# Bemert szegmens -> bit kiosztas (a segment_helper meresebol).
-# Ha ujra kimered es mas jon ki, csak ezt a tablat kell atirni.
+# HARDVER VERZIÓ KIVÁLASZTÁSA
 # --------------------------------------------------------------------------
-SEG_BITS = {
-    'A': 3,   # F helyett A jelent meg (eredeti F bitje 3 volt)
-    'B': 2,   # A helyett B jelent meg (eredeti A bitje 2 volt)
-    'C': 1,   # DP helyett C jelent meg (eredeti DP bitje 1 volt)
-    'D': 4,   # G szegmens? (logikai kovetkeztetes, mivel a G-re 'E' jott, ami 6 volt, D-re 'E' jott, ami 6 volt? Nem, varjunk)
-    'E': 5,   # D helyett E jelent meg (eredeti D bitje 5 volt)
-    'F': 7,   # B helyett F jelent meg (eredeti B bitje 7 volt)
-    'G': 6,   # E helyett G jelent meg (eredeti E bitje 6 volt)
-    'DP': 0,  # C helyett DP jelent meg (eredeti C bitje 0 volt)
+# 1: Régi bekötés (V1)
+# 2: Új bekötés (V2) - ALAPÉRTELMEZETT
+HW_VERSION = 2
+
+# Régi bekötés (V1) bitkiosztása
+SEG_BITS_V1 = {
+    'A': 3, 'B': 2, 'C': 1, 'D': 4, 'E': 5, 'F': 7, 'G': 6, 'DP': 0
 }
+
+# Új bekötés (V2) bitkiosztása (EDGFC.BA sorrend)
+SEG_BITS_V2 = {
+    'A': 7, 'B': 6, 'C': 4, 'D': 1, 'E': 0, 'F': 3, 'G': 2, 'DP': 5
+}
+
+# Aktuális kiosztás kiválasztása
+SEG_BITS = SEG_BITS_V2 if HW_VERSION == 2 else SEG_BITS_V1
 
 # Szamjegyek: mely szegmensek vilagitanak (megegyezik a firmware digitMap-jevel).
 DIGITS = {
@@ -104,10 +110,10 @@ def read_lines(ser, timeout, match=None, echo=False):
     return None
 
 
-def wait_for_ready(ser, timeout=25):
+def wait_for_ready(ser, timeout=60):
     """Megvarja, hogy az ESP32 keszen alljon."""
     print("Kapcsolat ellenorzese (ha nem valaszol, nyomd meg a panel RESET/EN gombjat)...")
-    print("Minden bejovo uzenetet kiirunk 10 masodpercig...")
+    print(f"Varakozas az eszközre (timeout: {timeout}mp)...")
     deadline = time.time() + timeout
     last_ping = 0.0
     
@@ -128,16 +134,21 @@ def wait_for_ready(ser, timeout=25):
             last_ping = now
 
         if ser.in_waiting > 0:
-            raw = ser.readline()
-            if not raw:
+            try:
+                raw = ser.readline()
+                if not raw:
+                    continue
+                line = raw.decode("utf-8", errors="ignore").strip()
+            except Exception as e:
+                print(f"    [!] Olvasasi hiba: {e}")
                 continue
-            line = raw.decode("utf-8", errors="ignore").strip()
+                
             if not line:
                 continue
             print(f"    [ESP] {line}")
             
             # Barmilyen jel, ami arra utal, hogy a programunk fut
-            ready_tokens = ["DIAG_READY", "Setup kesz.", "Diagnosztika", "VAL:", "OK", "OFF", "Sikeres lekerdezes!"]
+            ready_tokens = ["DIAG_READY", "Setup kesz.", "Diagnosztika", "VAL:", "OK", "OFF", "Sikeres lekerdezes!", "IMACnoise"]
             if any(token in line for token in ready_tokens):
                 return True
         else:
@@ -227,6 +238,9 @@ Mit irhatsz be:
   H C P E F L U O - _   karakterek
   A,B,G          szegmensek vesszovel felsorolva (A B C D E F G DP)
   bit 0-7        egyes bitek tesztelese (pl. bit 2)
+  pin <p> <s>    lab vezerles (pl: pin 16 1, pin 17 1, pin 18 0) - (p: 0-48; s: 0, 1)
+  ping           kapcsolat ellenorzese (PONG választ várunk)
+  dtr / rts      soros vezerlojelek atvaltasa (ha nincs válasz)
   meres          automatikus szegmens-kereso program
   all / off      minden be / minden ki
   raw 90 / 0x5A  nyers bajt (0-255)
@@ -251,39 +265,69 @@ def run_helper():
     print(f"Csatlakozas a(z) {port} porthoz...")
 
     try:
-        ser = serial.Serial(port, baud, timeout=0.5)
-        # ESP32 Standard Reset Sequence
-        print("Hardveres reset vegrehajtasa...")
-        ser.dtr = False 
-        ser.rts = True
-        time.sleep(0.1)
-        ser.rts = False
-        time.sleep(0.5)
-        ser.dtr = True
-        time.sleep(0.5)
+        # Az ESP32-S3 nativ USB-jehez erdemes a DTR/RTS-t True-ra allitani a vetelhez.
+        ser = serial.Serial(port, baud, timeout=1.0)
+        ser.setDTR(True)
+        ser.setRTS(True)
+        print("Varakozas az eszköz ebredesere (2mp)...")
+        time.sleep(2.0)
+        ser.reset_input_buffer()
     except Exception as e:
         print(f"\nHiba a port megnyitasakor: {e}")
-        print("Ellenorizd, hogy a megfelelo portot valasztottad-e, es be van-e zarva az Arduino Serial Monitor!")
+        if "Access is denied" in str(e) or "hozzáférés megtagadva" in str(e).lower():
+            print("\nHIBA: A portot valoszinu egy masik program (pl. Arduino Serial Monitor) hasznalja!")
+        print("Ellenorizd a csatlakozast es probald ujra.")
         return
 
     try:
-        if not wait_for_ready(ser):
-            print("\nFIGYELEM: Nem sikerult biztos kapcsolatot letesiteni.")
-            print("Megprobaljuk a parancskuldest, de lehet, hogy nem lesz hatasa.\n")
-        else:
-            print("ESP32 keszen all.\n")
+        print("Kapcsolodva. (Ha nem reagal a kijelzo, nyomj egy RESET-et a panelen.)\n")
 
         ser.reset_input_buffer()
         print(HELP)
         print()
 
+        # Háttérszál az ESP üzeneteinek folyamatos olvasásához
+        def listener():
+            while ser.is_open:
+                try:
+                    if ser.in_waiting > 0:
+                        # Olvassunk be mindent, ami vár
+                        data = ser.read(ser.in_waiting)
+                        try:
+                            text = data.decode("utf-8", errors="ignore")
+                            if text:
+                                # Kitisztítjuk az üres sorokat és szépen kiírjuk
+                                for line in text.splitlines():
+                                    line = line.strip()
+                                    if line:
+                                        print(f"\n    [ESP] {line}")
+                                # Visszaírjuk a promptot
+                                print("Mit irjak ki? > ", end="", flush=True)
+                        except Exception as e:
+                            print(f"\n[!] Hiba a dekodolaskor: {e}")
+                except Exception:
+                    break
+                time.sleep(0.05)
+
+        t = threading.Thread(target=listener, daemon=True)
+        t.start()
+
         while True:
             text = input("Mit irjak ki? > ")
             cmd = text.strip().lower()
+            if not cmd:
+                continue
             if cmd in ("q", "quit", "exit", "kilep"):
                 break
             if cmd in ("?", "help", "sugo"):
                 print(HELP)
+                continue
+
+            if cmd == "ping":
+                print("  Ping kuldese...")
+                ser.write(b"PING\n")
+                ser.flush()
+                # A választ a háttérszál fogja kiírni, ha megérkezik
                 continue
 
             if cmd == "meres":
@@ -310,6 +354,36 @@ def run_helper():
                 print("}")
                 print("\nMasold le ezt a tablat, vagy kuldd el nekem, es frissitem a kodot!\n")
                 ser.write(b"VAL:0\n") # Kikapcsoljuk a teszt vegen
+                continue
+
+            if cmd.startswith("pin"):
+                parts = cmd.split()
+                if len(parts) == 3:
+                    try:
+                        p = int(parts[1])
+                        v = int(parts[2])
+                        if 0 <= p <= 48 and v in (0, 1):
+                            ser.write(f"PIN:{p}:{v}\n".encode())
+                            ser.flush()
+                            # A visszaigazolást a háttérszál fogja kiírni
+                        else:
+                            print("  Hiba: A labnak 0-48 kozott kell lennie, az erteknek pedig 0 vagy 1.")
+                    except ValueError:
+                        print("  Hiba: Ervenytelen szamformatum.")
+                else:
+                    print("  Hasznalat: pin <lab> <ertek>  (pl: pin 7 1)")
+                continue
+
+            if cmd == "dtr":
+                new_val = not ser.dtr
+                ser.setDTR(new_val)
+                print(f"  DTR allapotat megvaltoztattam: {new_val}")
+                continue
+
+            if cmd == "rts":
+                new_val = not ser.rts
+                ser.setRTS(new_val)
+                print(f"  RTS allapotat megvaltoztattam: {new_val}")
                 continue
 
             value, label = parse_input(text)
