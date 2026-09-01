@@ -133,8 +133,6 @@ void logDiagnostics(const char* tag);
 void showP();
 void showO();
 void pairingSuccessFeedback();
-bool isBroadcast(const uint8_t *mac);
-bool isAllZero(const uint8_t *mac);
 bool addOrUpdatePeer(const uint8_t *mac, uint8_t channel = 0);
 void onEspNowDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len);
 void setupEspNow();
@@ -267,11 +265,51 @@ int autoBackToReadySec = 30;    // Hány mp után álljon vissza "Mérésre kés
 float noisePauseMultiplier = 4.0f; // Hirtelen zajszorzó a 10 mp-es ingadozáshoz (0: kikapcsolva, alap: 4.0)
 bool windFilterEnabled = true;  // Szél-kiszűrés finomítása aktív-e
 bool hasPhysicalButton = false; // Van-e fizikai inditógomb bekötve (GPIO 13). Ha false, csak Web / Remote irányít.
-bool espNowEnabled = false;     // ESP-NOW Távirányító fogadás engedélyezése
-uint8_t pairedRemoteMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-bool hasPairedRemote = false;
-unsigned long lastRemoteSeenMs = 0; // Utolsó vett távirányító életjel/parancs ideje
+bool espNowEnabled = true;      // ESP-NOW Távirányító fogadás engedélyezése
+
+// --- Távirányító (ESP-NOW) ---
+// Nincs párosítás: bármelyik távirányító parancsát elfogadjuk, amíg
+// espNowEnabled igaz. Az utolsó látott MAC csak megjelenítésre szolgál,
+// NVS-be nem kerül (ezért nem is lehet "elavult párosítás" állapot).
+uint8_t lastRemoteMac[6] = {0, 0, 0, 0, 0, 0};
+bool hasSeenRemote = false;
+volatile unsigned long lastRemoteSeenMs = 0; // Utolsó vett távirányító életjel/parancs ideje (a WiFi taszk írja)
+volatile char lastRemoteBtn = 0;             // Utoljára lenyomott távirányító gomb ('S', 'P', 'E', 'O')
+volatile unsigned long lastRemoteBtnMs = 0;  // Utolsó gombnyomás ideje (millis)
 const unsigned long REMOTE_TIMEOUT_MS = 8000; // 8 mp timeout az életjel hiánya esetén
+
+// A recv callback a WiFi taszkban fut, ezért ott csak flaget állítunk,
+// a tényleges parancsvégrehajtás (kijelző, hang, mérésindítás) a loop()-ban
+// történik - különben a blokkoló műveletek megbénítják az ESP-NOW vételt.
+volatile char pendingRemoteCmd = 0;
+volatile bool remoteLinkFeedbackPending = false;
+bool remoteLinkWasUp = false;
+
+// Duplikátumszűrés: a távirányító minden parancsot 3x küld ki (broadcastnál
+// nincs link-szintű újraküldés), és várólistázás esetén később még egyszer.
+// Ugyanaz a sorszám ezen az ablakon belül csak egyszer hat.
+// Több slot kell, mert a várólistás újraküldés közben már újabb gombnyomás
+// (újabb sorszám) is beérkezhet - egy slot esetén a késői ismétlés átcsúszna.
+const unsigned long REMOTE_CMD_DEDUP_MS = 4000;
+const int REMOTE_SEQ_SLOTS = 6;
+uint8_t seenRemoteSeq[REMOTE_SEQ_SLOTS] = {0};
+unsigned long seenRemoteSeqMs[REMOTE_SEQ_SLOTS] = {0};
+int seenRemoteSeqNext = 0;
+
+// true, ha ez a sorszám friss duplikátum (ekkor a parancsot el kell dobni)
+bool isDuplicateRemoteSeq(uint8_t seq) {
+  unsigned long now = millis();
+  for (int i = 0; i < REMOTE_SEQ_SLOTS; i++) {
+    if (seenRemoteSeq[i] == seq && seenRemoteSeqMs[i] != 0 &&
+        (now - seenRemoteSeqMs[i] < REMOTE_CMD_DEDUP_MS)) {
+      return true;
+    }
+  }
+  seenRemoteSeq[seenRemoteSeqNext] = seq;
+  seenRemoteSeqMs[seenRemoteSeqNext] = now;
+  seenRemoteSeqNext = (seenRemoteSeqNext + 1) % REMOTE_SEQ_SLOTS;
+  return false;
+}
 int buzzerVolume = 100;         // Zümmer hangerő 0..100% (0: néma)
 volatile bool testBeepTriggered = false; // Buzzer teszt bep bep indító flag a loop()-nak
 
@@ -565,15 +603,23 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         .content { display: none; }
         .content.active { display: block; }
         canvas { width: 100%; height: 280px; background: #1a1a1a; border-radius: 5px; margin-top: 3px; }
-        .chart-container { display: flex; gap: 6px; align-items: stretch; margin-top: 2px; height: 280px; width: 100%; box-sizing: border-box; }
+        .live-top-panel { background: #1e1e1e; padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; border: 1px solid #333; }
+        .live-top-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+        .live-pilot-box { background: #161616; padding: 8px 10px; border-radius: 6px; border: 1px solid #282828; display: flex; flex-direction: column; justify-content: center; }
+        .live-status-box { background: #161616; padding: 8px 10px; border-radius: 6px; border: 1px solid #282828; display: flex; flex-direction: column; justify-content: center; gap: 4px; }
+        .live-score-box { background: #161616; padding: 6px 10px; border-radius: 6px; border: 1px solid #282828; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+        .live-ctrl-box { display: flex; flex-direction: column; justify-content: center; }
+        .live-chart-card { background: #1a1a1a; padding: 10px 12px; border-radius: 8px; border: 1px solid #2a2a2a; display: flex; flex-direction: column; margin-bottom: 0; }
+        
+        .chart-container { display: flex; gap: 8px; align-items: stretch; margin-top: 2px; height: 320px; width: 100%; box-sizing: border-box; }
         .chart-box { flex: 1; min-width: 0; height: 100%; position: relative; }
-        .chart-box canvas { width: 100% !important; height: 100% !important; min-height: 280px; display: block; margin-top: 0; }
-        .meter-box { width: 30px; height: 100%; background: #151515; border-radius: 5px; border: 1px solid #333; display: flex; flex-direction: column; align-items: center; padding: 4px 2px; position: relative; box-sizing: border-box; }
-        .meter-track { width: 12px; flex: 1; background: #222; border-radius: 4px; position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+        .chart-box canvas { width: 100% !important; height: 100% !important; min-height: 320px; display: block; margin-top: 0; }
+        .meter-box { width: 34px; height: 100%; background: #151515; border-radius: 5px; border: 1px solid #333; display: flex; flex-direction: column; align-items: center; padding: 4px 2px; position: relative; box-sizing: border-box; }
+        .meter-track { width: 14px; flex: 1; background: #222; border-radius: 4px; position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
         .meter-fill { width: 100%; height: 0%; background: #00e676; border-radius: 4px; transition: height 0.15s ease, background 0.15s ease; }
         .meter-ref-line { position: absolute; left: 0; right: 0; height: 2px; background: #f44336; z-index: 2; box-shadow: 0 0 3px #f44336; }
-        .meter-label { font-size: 7px; color: #888; text-align: center; margin-top: 2px; writing-mode: vertical-rl; transform: rotate(180deg); letter-spacing: 1px; }
-        .meter-val { font-size: 7px; color: #fff; font-weight: bold; margin-bottom: 1px; text-align: center; }
+        .meter-label { font-size: 8px; color: #888; text-align: center; margin-top: 3px; writing-mode: vertical-rl; transform: rotate(180deg); letter-spacing: 1px; font-weight: bold; }
+        .meter-val { font-size: 8px; color: #fff; font-weight: bold; margin-bottom: 2px; text-align: center; }
         .btn { background: #00e676; color: black; border: none; padding: 9px 12px; border-radius: 6px; cursor: pointer; width: 100%; font-size: 0.9em; font-weight: bold; margin-top: 4px; -webkit-user-select: none; -webkit-touch-callout: none; user-select: none; touch-action: manipulation; }
         .btn:active { transform: scale(0.98); }
         .btn-stop { background: #f44336; color: #fff; }
@@ -586,39 +632,35 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         input, select { width: 100%; padding: 8px; background: #2c2c2c; border: 1px solid #444; border-radius: 5px; color: white; box-sizing: border-box; font-size: 14px; }
         .info { font-size: 0.75em; color: #888; margin-top: 3px; }
         
-        .live-grid { display: flex; flex-direction: column; }
         .tablet-grid-2 { display: block; }
         .tablet-grid-3 { display: block; }
 
         /* ====== IPAD & TABLET RESPONSIVE STYLES (>= 768px) ====== */
         @media (min-width: 768px) {
-            body { padding: 12px 18px 30px 18px; }
-            .container { max-width: 1180px; }
-            .header-bar { margin: 4px 0 10px 0; }
-            h1 { font-size: 1.45em; letter-spacing: 1px; text-align: left; }
-            .tabs { gap: 6px; margin-bottom: 12px; border-bottom: 2px solid #2a2a2a; }
-            .tab { font-size: 0.95em; padding: 8px 16px; border-radius: 6px 6px 0 0; }
-            .card { padding: 12px 14px; border-radius: 10px; margin-bottom: 10px; }
+            body { padding: 10px 16px 20px 16px; }
+            .container { max-width: 1240px; }
+            .header-bar { margin: 2px 0 8px 0; }
+            h1 { font-size: 1.4em; letter-spacing: 1px; text-align: left; }
+            .tabs { gap: 6px; margin-bottom: 10px; border-bottom: 2px solid #2a2a2a; }
+            .tab { font-size: 0.95em; padding: 7px 15px; border-radius: 6px 6px 0 0; }
+            .card { padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; }
             
-            /* Live Dashboard: 2-column layout */
-            .live-grid { display: grid; grid-template-columns: 340px 1fr; gap: 14px; align-items: stretch; }
-            .live-col-left { display: flex; flex-direction: column; gap: 8px; }
-            .live-col-left .score-display { padding: 12px 14px; margin-bottom: 0; }
-            .score-big { font-size: 4.8em; }
-            .score-label { font-size: 0.85em; }
-            #active-pilot-badge { font-size: 1.15em !important; }
+            /* Live Screen: Top 1/4 info strip + Bottom 3/4 Chart */
+            #live { display: flex; flex-direction: column; min-height: calc(100vh - 120px); }
+            .live-top-panel { padding: 10px 12px; margin-bottom: 8px; }
+            .live-top-grid { display: grid; grid-template-columns: 1.45fr 1.05fr 0.8fr 1.15fr; gap: 10px; align-items: stretch; }
+            .score-big { font-size: 3.8em; }
+            #active-pilot-badge { font-size: 1.05em !important; }
             #status-val-small { font-size: 0.95em !important; }
-            #rpm-val-display { font-size: 0.95em !important; }
-            #model-diag-badge span { font-size: 0.85em; padding: 4px 8px; border-radius: 6px; }
-            .live-col-left .btn { padding: 14px 16px; font-size: 1.1em; border-radius: 8px; }
-            
-            .live-col-right { display: flex; flex-direction: column; }
-            .live-col-right .card { height: 100%; box-sizing: border-box; margin-bottom: 0; display: flex; flex-direction: column; }
-            .chart-container { height: 420px; flex: 1; }
-            .chart-box canvas { min-height: 420px; }
+            #rpm-val-display { font-size: 0.9em !important; }
+            .live-ctrl-box .btn { padding: 12px 14px; font-size: 1.05em; height: 100%; min-height: 52px; border-radius: 6px; }
+
+            .live-chart-card { flex: 1; padding: 10px 12px; }
+            .chart-container { height: calc(100vh - 280px); min-height: 480px; max-height: 750px; flex: 1; }
+            .chart-box canvas { min-height: 480px; }
             .meter-box { width: 44px; padding: 6px 3px; }
             .meter-track { width: 16px; }
-            .meter-val { font-size: 10px; margin-bottom: 2px; }
+            .meter-val { font-size: 10px; margin-bottom: 3px; }
             .meter-label { font-size: 9px; margin-top: 4px; }
             
             /* Multi-column grids for other tabs */
@@ -626,7 +668,7 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             .tablet-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
             
             /* History & Spectrum & Doppler */
-            #spectrum canvas, #doppler canvas, #histChart { height: 400px !important; }
+            #spectrum canvas, #doppler canvas, #histChart { height: 420px !important; }
             .history-split { display: grid; grid-template-columns: 1fr 1.2fr; gap: 14px; }
             
             /* Admin forms */
@@ -636,12 +678,12 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
 
         /* Large Tablets / iPad Pro / Desktop (>= 1024px) */
         @media (min-width: 1024px) {
-            .container { max-width: 1360px; }
-            .live-grid { grid-template-columns: 380px 1fr; gap: 18px; }
-            .score-big { font-size: 5.6em; }
-            .chart-container { height: 480px; }
-            .chart-box canvas { min-height: 480px; }
-            #spectrum canvas, #doppler canvas, #histChart { height: 460px !important; }
+            .container { max-width: 1400px; }
+            .live-top-grid { grid-template-columns: 1.5fr 1.1fr 0.85fr 1.2fr; gap: 12px; }
+            .score-big { font-size: 4.4em; }
+            .chart-container { height: calc(100vh - 290px); min-height: 540px; max-height: 850px; }
+            .chart-box canvas { min-height: 540px; }
+            #spectrum canvas, #doppler canvas, #histChart { height: 480px !important; }
         }
     </style>
 </head>
@@ -654,7 +696,6 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         
         <div class="tabs">
             <div class="tab active" onclick="showTab('live')">Measurement</div>
-            <div class="tab" onclick="showTab('pilots')">Pilots</div>
             <div class="tab" onclick="showTab('history')">History</div>
             <div class="tab" onclick="showTab('spectrum')">Spectrum</div>
             <div class="tab" onclick="showTab('calibrate')">Calibration</div>
@@ -664,130 +705,103 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         </div>
 
         <div id="live" class="content active">
-            <div class="live-grid">
-                <div class="live-col-left">
-                    <div class="score-display" style="display:flex; justify-content:space-between; align-items:center; background:#1e1e1e; padding:6px 10px; border-radius:8px; margin-bottom:5px; border:1px solid #333; text-align:left;">
-                        <div style="flex:1; min-width:0; display:flex; flex-direction:column; justify-content:center; gap:3px;">
-                            <div style="display:flex; align-items:center; gap:6px; overflow:hidden;">
-                                <span id="active-pilot-badge" style="color:#00e676; font-weight:bold; font-size:0.92em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">#1 Pilot (K1)</span>
-                                <a href="javascript:void(0)" onclick="showTab('pilots')" style="color:#2196F3; text-decoration:none; font-size:0.75em; font-weight:bold; flex-shrink:0; background:rgba(33,150,243,0.15); padding:1px 5px; border-radius:4px;">[Vált]</a>
+            <!-- Felső 1/4: Teljes szélességű mérési paraméterek és információs sáv -->
+            <div class="live-top-panel">
+                <div class="live-top-grid">
+                    <!-- 1. Pilóta adatok és sorszám -->
+                    <div class="live-pilot-box">
+                        <div style="font-size:0.8em; font-weight:bold; color:#00e676; margin-bottom:4px; display:flex; align-items:center; gap:4px;">🧑‍✈️ PILÓTA & MÉRÉS</div>
+                        <div style="display:flex; gap:6px; align-items:center; margin-bottom:4px;">
+                            <div style="display:flex; gap:2px; align-items:center;">
+                                <button type="button" class="btn" style="width:28px; height:28px; padding:0; margin:0; background:#333; color:#fff; font-size:1.0em;" onclick="stepPilotNum(-1)">-1</button>
+                                <input type="number" id="plt-num" min="1" max="999" value="1" style="width:48px; height:28px; padding:2px; margin:0; text-align:center; font-size:1.05em; font-weight:bold; background:#2c2c2c; border:1px solid #444; border-radius:4px; color:#fff;" onchange="savePilot()">
+                                <button type="button" class="btn" style="width:28px; height:28px; padding:0; margin:0; background:#333; color:#fff; font-size:1.0em;" onclick="stepPilotNum(1)">+1</button>
                             </div>
-                            <div style="display:flex; align-items:center; gap:6px; flex-wrap:nowrap; overflow:hidden;">
-                                <span id="status-val-small" style="font-size:0.8em; color:#00e676; font-weight:bold; letter-spacing:0.3px; white-space:nowrap;">READY</span>
-                                <span id="rpm-val-display" style="font-size:0.8em; color:#2196F3; font-weight:bold; display:none; background:rgba(33, 150, 243, 0.15); border-radius:4px; padding:1px 5px; white-space:nowrap;">0 RPM</span>
-                                <span id="remote-status-badge" style="display:none; font-size:0.7em; padding:1px 4px; border-radius:6px; background:#333; color:#888; white-space:nowrap;">🎮 Nincs</span>
-                            </div>
+                            <label style="display:flex; align-items:center; gap:3px; cursor:pointer; font-size:0.75em; color:#bbb; margin:0; user-select:none;" title="Minden mérés indításakor automatikusan 1-gyel nő a sorszám">
+                                <input type="checkbox" id="plt-auto-inc" style="width:auto; margin:0;" onchange="savePilot()">
+                                <span>Auto +1</span>
+                            </label>
                         </div>
-                        <div style="text-align:right; margin-left:10px; flex-shrink:0; display:flex; flex-direction:column; align-items:flex-end; justify-content:center;">
-                            <div class="score-label">SCORE</div>
-                            <div id="rem-val-big" class="score-big">-</div>
+                        <div style="display:grid; grid-template-columns: 1fr 1fr; gap:4px;">
+                            <input type="text" id="plt-name" placeholder="Pilóta neve (pl. Kovács János)" style="padding:4px 6px; font-size:0.82em; height:28px;" onchange="savePilot()">
+                            <select id="plt-round" style="padding:2px 6px; font-size:0.82em; height:28px;" onchange="savePilot()">
+                                <option value="Known 1">Ismert 1 (K1)</option>
+                                <option value="Known 2">Ismert 2 (K2)</option>
+                                <option value="Unknown 1">Ismeretlen 1 (U1)</option>
+                                <option value="Unknown 2">Ismeretlen 2 (U2)</option>
+                                <option value="Freestyle">Freestyle (Free)</option>
+                                <option value="Test">Teszt repülés</option>
+                            </select>
                         </div>
+                        <div id="pilot-save-msg" style="display:none; font-size:0.72em; text-align:center; margin-top:2px; color:#00e676;"></div>
                     </div>
-                    <div id="model-diag-badge" style="display:flex; justify-content:center; gap:5px; flex-wrap:wrap; margin-bottom:4px; font-size:0.72em;">
-                        <span id="badge-confidence" style="background:#1b5e20; color:#00e676; padding:2px 6px; border-radius:6px; font-weight:bold;">🎯 Conf: 100%</span>
-                        <span id="badge-bpf" style="background:#1565c0; color:#90caf9; padding:2px 6px; border-radius:6px;">⚡ BPF: 0 Hz</span>
-                        <span id="badge-foreign" style="display:none; background:#222; color:#888; padding:2px 6px; border-radius:6px;">✈️ Tiszta</span>
-                    </div>
-                    <div id="cloud-status-msg" style="text-align:center; margin-bottom:4px; font-weight:bold; font-size:0.75em; display:none;"></div>
 
-                    <div id="controls-idle">
-                        <button class="btn" onclick="startMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">START MEASUREMENT</button>
-                    </div>
-                    <div id="controls-running" style="display:none;">
-                        <div class="btn-group">
-                            <button id="pause-btn" class="btn btn-pause" onclick="pauseMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">PAUSE</button>
-                            <button id="stop-btn" class="btn btn-stop" onclick="stopMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">STOP</button>
+                    <!-- 2. Státusz & Diagnosztika -->
+                    <div class="live-status-box">
+                        <div style="display:flex; align-items:center; justify-content:space-between; gap:4px; overflow:hidden;">
+                            <span id="active-pilot-badge" style="color:#00e676; font-weight:bold; font-size:0.95em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">#1 Pilot (K1)</span>
+                            <span id="rpm-val-display" style="font-size:0.8em; color:#2196F3; font-weight:bold; display:none; background:rgba(33, 150, 243, 0.15); border-radius:4px; padding:1px 5px; white-space:nowrap;">0 RPM</span>
+                        </div>
+                        <div style="display:flex; align-items:center; gap:6px;">
+                            <span id="status-val-small" style="font-size:0.85em; color:#00e676; font-weight:bold; letter-spacing:0.4px; white-space:nowrap;">READY</span>
+                            <span id="remote-status-badge" style="display:none; font-size:0.7em; padding:1px 4px; border-radius:4px; background:#333; color:#888; white-space:nowrap;">🎮 Nincs</span>
+                        </div>
+                        <div id="model-diag-badge" style="display:flex; gap:4px; flex-wrap:wrap; font-size:0.72em;">
+                            <span id="badge-confidence" style="background:#1b5e20; color:#00e676; padding:1px 5px; border-radius:4px; font-weight:bold;">🎯 Conf: 100%</span>
+                            <span id="badge-bpf" style="background:#1565c0; color:#90caf9; padding:1px 5px; border-radius:4px;">⚡ BPF: 0 Hz</span>
+                            <span id="badge-foreign" style="display:none; background:#222; color:#888; padding:1px 5px; border-radius:4px;">✈️ Tiszta</span>
                         </div>
                     </div>
-                    <div id="controls-finished" style="display:none;">
-                        <button class="btn" onclick="ackMeasurement()" style="background:#2196F3; padding: 10px 14px; font-size: 1.0em;">BACK / NEW MEASUREMENT</button>
+
+                    <!-- 3. Hatalmas Pontszám (SCORE) -->
+                    <div class="live-score-box">
+                        <div class="score-label" style="font-size:0.65em; color:#888; font-weight:bold; letter-spacing:1px; line-height:1;">SCORE</div>
+                        <div id="rem-val-big" class="score-big">-</div>
+                    </div>
+
+                    <!-- 4. Vezérlő Gombok -->
+                    <div class="live-ctrl-box">
+                        <div id="controls-idle">
+                            <button class="btn" onclick="startMeasurement()" style="padding:10px 14px; font-size:1.0em; height:100%; min-height:48px;">START MEASUREMENT</button>
+                        </div>
+                        <div id="controls-running" style="display:none;">
+                            <div class="btn-group" style="margin-top:0;">
+                                <button id="pause-btn" class="btn btn-pause" onclick="pauseMeasurement()" style="padding:10px 8px; font-size:0.95em; min-height:48px;">PAUSE</button>
+                                <button id="stop-btn" class="btn btn-stop" onclick="stopMeasurement()" style="padding:10px 8px; font-size:0.95em; min-height:48px;">STOP</button>
+                            </div>
+                        </div>
+                        <div id="controls-finished" style="display:none;">
+                            <button class="btn" onclick="ackMeasurement()" style="background:#2196F3; padding:10px 14px; font-size:1.0em; min-height:48px;">BACK / NEW MEASUREMENT</button>
+                        </div>
                     </div>
                 </div>
-
-                <div class="live-col-right">
-                    <div class="card" style="padding: 6px 8px; background: #1a1a1a; margin-bottom: 6px;">
-                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                            <span style="font-size:0.8em; color:#aaa; font-weight:bold;" id="chart-scale-label">NOISE CURVE (RMS)</span>
-                            <div style="display:flex; gap:4px;">
-                                <button id="btn-scale-rms" onclick="setChartMode('rms')" style="background:#2196F3; color:white; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">RMS</button>
-                                <button id="btn-scale-db" onclick="setChartMode('db')" style="background:#333; color:#aaa; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">dB SPL</button>
-                            </div>
-                        </div>
-                        <div class="chart-container">
-                            <div class="chart-box">
-                                <canvas id="rmsChart"></canvas>
-                            </div>
-                            <div class="meter-box" title="Live Noise Level">
-                                <div id="meter-val" class="meter-val">0</div>
-                                <div class="meter-track">
-                                    <div id="meter-ref-line" class="meter-ref-line" style="bottom: 75%;" title="Reference Level"></div>
-                                    <div id="meter-fill" class="meter-fill"></div>
-                                </div>
-                                <div class="meter-label" id="meter-unit-label">LEVEL</div>
-                            </div>
-                        </div>
-                    </div>
-                </div>
+                <div id="cloud-status-msg" style="text-align:center; margin-top:3px; font-weight:bold; font-size:0.75em; display:none;"></div>
             </div>
-        </div>
 
-        <div id="pilots" class="content">
-            <div class="card">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-                    <div style="color: #00e676; font-weight: bold; font-size:1.1em;">🧑‍✈️ Pilot & Flight Registration</div>
-                    <button id="voice-btn" class="btn" style="width:auto; margin-top:0; padding:6px 12px; font-size:0.85em; background:#e91e63; color:#fff;" onclick="startVoiceInput()">🎙️ DIKTÁLÁS</button>
-                </div>
-                
-                <div id="voice-status" style="display:none; padding:8px 12px; background:#2a1122; border:1px solid #e91e63; border-radius:6px; margin-bottom:12px; font-size:0.85em; color:#ff80ab; text-align:center;">
-                    🔴 <b>Hallgatom...</b> Mondd be a nevet vagy számot! (pl. <i>"Hármas pilóta Kovács János Ismert 1"</i>)
-                </div>
-
-                <div class="form-group">
-                    <label>Pilot Number (Sorszám)</label>
-                    <div style="display:flex; gap:6px;">
-                        <button class="btn" style="width:50px; margin-top:0; background:#333; color:#fff;" onclick="stepPilotNum(-1)">-1</button>
-                        <input type="number" id="plt-num" min="1" max="999" value="1" style="text-align:center; font-size:1.2em; font-weight:bold;">
-                        <button class="btn" style="width:50px; margin-top:0; background:#333; color:#fff;" onclick="stepPilotNum(1)">+1</button>
+            <!-- Alsó 3/4: Nagy Felbontású Diagram és Kivezérlésjelző -->
+            <div class="card live-chart-card">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span style="font-size:0.85em; color:#00e676; font-weight:bold;" id="chart-scale-label">SOUND PRESSURE (dB SPL)</span>
+                        <span id="meter-val-badge" style="font-size:0.78em; color:#fff; background:#2a2a2a; padding:1px 6px; border-radius:4px; font-weight:bold; border:1px solid #444;">-- dB</span>
+                    </div>
+                    <div style="display:flex; gap:4px;">
+                        <button id="btn-scale-db" onclick="setChartMode('db')" style="background:#2196F3; color:white; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">dB SPL</button>
+                        <button id="btn-scale-rms" onclick="setChartMode('rms')" style="background:#333; color:#aaa; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">RMS</button>
                     </div>
                 </div>
-                <div class="form-group" style="margin-top:10px;">
-                    <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:normal;">
-                        <input type="checkbox" id="plt-auto-inc" style="width:auto; margin:0;" onchange="savePilot()">
-                        <span><b>Sorszám automatikus növelése (+1 mérésenként)</b></span>
-                    </label>
-                    <div class="info" style="margin-top:2px; font-size:0.8em; color:#888;">
-                        <b>Bekapcsolva:</b> Minden mérés indításakor a sorszám automatikusan 1-gyel nő a beállított értéktől.<br>
-                        <b>Kikapcsolva:</b> Manuális üzemmód – minden méréshez külön be kell állítani a sorszámot.
+                <div class="chart-container">
+                    <div class="chart-box">
+                        <canvas id="rmsChart"></canvas>
                     </div>
-                </div>
-                <div class="form-group">
-                    <label>Pilot Name (Név)</label>
-                    <div style="display:flex; gap:6px;">
-                        <input type="text" id="plt-name" placeholder="pl. Kovács János">
-                        <button class="btn" style="width:45px; margin-top:0; background:#333; color:#ff80ab; font-size:1.1em;" title="Név diktálása" onclick="startVoiceField('name')">🎙️</button>
+                    <div class="meter-box" title="Live Noise Level">
+                        <div id="meter-val" class="meter-val">0</div>
+                        <div class="meter-track">
+                            <div id="meter-ref-line" class="meter-ref-line" style="bottom: 75%;" title="Reference Level"></div>
+                            <div id="meter-fill" class="meter-fill"></div>
+                        </div>
+                        <div class="meter-label" id="meter-unit-label">dB SPL</div>
                     </div>
-                </div>
-                <div class="form-group">
-                    <label>Flight Round / Category (Forduló)</label>
-                    <select id="plt-round">
-                        <option value="Known 1">Known 1 (Ismert 1)</option>
-                        <option value="Known 2">Known 2 (Ismert 2)</option>
-                        <option value="Unknown 1">Unknown 1 (Ismeretlen 1)</option>
-                        <option value="Unknown 2">Unknown 2 (Ismeretlen 2)</option>
-                        <option value="Freestyle">Freestyle (Zenés kűr)</option>
-                        <option value="Test">Test Flight (Teszt)</option>
-                    </select>
-                </div>
-                <div class="btn-group" style="display:flex; gap:10px;">
-                    <button class="btn" onclick="savePilot()" style="background:#00e676; color:#000;">💾 ASSIGN TO FLIGHT</button>
-                    <button class="btn" onclick="nextPilot()" style="background:#2196F3; color:#fff;">⏩ NEXT PILOT (+1)</button>
-                </div>
-                <div id="pilot-save-msg" style="margin-top:10px; text-align:center; font-weight:bold; font-size:0.9em; display:none;"></div>
-            </div>
-            <div class="card">
-                <div style="color:#2196F3; font-weight:bold; margin-bottom:6px;">🎙️ Hangfelismerés és Diktálás Info</div>
-                <div style="font-size:0.85em; line-height:1.6; color:#bbb;">
-                    A <b>DIKTÁLÁS</b> gombbal egyszerre is bemondhatod a telefonodnak: pl. <i>„Ötös pilóta Nagy Péter Freestyle”</i>. A rendszer automatikusan kinyeri a sorszámot (5), a nevet (Nagy Péter) és a kategóriát, majd hozzárendeli a repüléshez.
                 </div>
             </div>
         </div>
@@ -843,8 +857,8 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     <span id="hist-chart-title" style="color:#00e676; font-weight:bold; font-size:0.85em;">SELECTED FLIGHT CURVE</span>
                     <button onclick="closeHistoryDetail()" style="background:#333; color:#aaa; border:none; padding:2px 8px; border-radius:4px; font-size:0.75em; cursor:pointer;">✖ Close</button>
                 </div>
-                <div class="chart-container" style="height:260px;">
-                    <div class="chart-box" style="height:260px;">
+                <div class="chart-container">
+                    <div class="chart-box">
                         <canvas id="histChart"></canvas>
                     </div>
                 </div>
@@ -853,8 +867,8 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
 
         <div id="spectrum" class="content">
             <div class="card" style="padding:6px 8px;">
-                <div class="chart-container" style="height:260px;">
-                    <div class="chart-box" style="height:260px;">
+                <div class="chart-container">
+                    <div class="chart-box">
                         <canvas id="spectrumChart"></canvas>
                     </div>
                 </div>
@@ -868,104 +882,119 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         </div>
 
         <div id="calibrate" class="content">
-            <div class="card">
-                <div class="stats">
-                    <div class="stat-item">Current RMS<br><span id="cal-rms" class="stat-value">-</span></div>
-                    <div class="stat-item">Estimated score<br><span id="cal-score" class="stat-value">-</span></div>
-                </div>
-                <div class="info" style="margin-top:10px; text-align:center; color:#00e676;">
-                    This score would remain if the sound stayed at this volume throughout.
-                </div>
-            </div>
-            <div class="card" style="border: 2px solid #00e676;">
-                <h3 style="margin-top:0; color:#00e676; font-size: 1.1em;">Smart Training</h3>
-                <div class="info" style="margin-bottom:10px;">
-                    Start the model at different RPMs and teach the machine the three main points. The system calculates the exact characteristics from these.
-                </div>
-                
-                <div style="display: flex; flex-direction: column; gap: 10px;">
-                    <div>
-                        <button id="train-btn-0" class="btn" 
-                            onmousedown="startTraining(0)" onmouseup="stopTraining()"
-                            ontouchstart="startTraining(0)" ontouchend="stopTraining()"
-                            style="background:#00c853; font-weight: bold; margin-top:0;">
-                            1. LOW / IDLE (9.5 POINTS)
-                        </button>
-                        <div id="train-info-0" class="info" style="text-align:center;">-</div>
+            <div class="tablet-grid-2">
+                <div class="card">
+                    <div class="stats">
+                        <div class="stat-item">Current RMS<br><span id="cal-rms" class="stat-value">-</span></div>
+                        <div class="stat-item">Estimated score<br><span id="cal-score" class="stat-value">-</span></div>
                     </div>
-                    <div>
-                        <button id="train-btn-1" class="btn" 
-                            onmousedown="startTraining(1)" onmouseup="stopTraining()"
-                            ontouchstart="startTraining(1)" ontouchend="stopTraining()"
-                            style="background:#ff9800; font-weight: bold; margin-top:0;">
-                            2. MEDIUM THROTTLE (6.0 POINTS)
-                        </button>
-                        <div id="train-info-1" class="info" style="text-align:center;">-</div>
-                    </div>
-                    <div>
-                        <button id="train-btn-2" class="btn" 
-                            onmousedown="startTraining(2)" onmouseup="stopTraining()"
-                            ontouchstart="startTraining(2)" ontouchend="stopTraining()"
-                            style="background:#d50000; font-weight: bold; margin-top:0; color:white;">
-                            3. FULL THROTTLE (3.0 POINTS)
-                        </button>
-                        <div id="train-info-2" class="info" style="text-align:center;">-</div>
+                    <div class="info" style="margin-top:10px; text-align:center; color:#00e676;">
+                        This score would remain if the sound stayed at this volume throughout.
                     </div>
                 </div>
-                
-                <div id="train-status" style="text-align:center; margin-top:10px; font-weight:bold; height:20px; font-size: 0.9em; color:#00e676;">Press and hold the buttons to perform the measurements.</div>
+                <div class="card" style="border: 2px solid #00e676;">
+                    <h3 style="margin-top:0; color:#00e676; font-size: 1.1em;">Smart Training</h3>
+                    <div class="info" style="margin-bottom:10px;">
+                        Start the model at different RPMs and teach the machine the three main points. The system calculates the exact characteristics from these.
+                    </div>
+                    
+                    <div style="display: flex; flex-direction: column; gap: 10px;">
+                        <div>
+                            <button id="train-btn-0" class="btn" 
+                                onmousedown="startTraining(0)" onmouseup="stopTraining()"
+                                ontouchstart="startTraining(0)" ontouchend="stopTraining()"
+                                style="background:#00c853; font-weight: bold; margin-top:0;">
+                                1. LOW / IDLE (9.5 POINTS)
+                            </button>
+                            <div id="train-info-0" class="info" style="text-align:center;">-</div>
+                        </div>
+                        <div>
+                            <button id="train-btn-1" class="btn" 
+                                onmousedown="startTraining(1)" onmouseup="stopTraining()"
+                                ontouchstart="startTraining(1)" ontouchend="stopTraining()"
+                                style="background:#ff9800; font-weight: bold; margin-top:0;">
+                                2. MEDIUM THROTTLE (6.0 POINTS)
+                            </button>
+                            <div id="train-info-1" class="info" style="text-align:center;">-</div>
+                        </div>
+                        <div>
+                            <button id="train-btn-2" class="btn" 
+                                onmousedown="startTraining(2)" onmouseup="stopTraining()"
+                                ontouchstart="startTraining(2)" ontouchend="stopTraining()"
+                                style="background:#d50000; font-weight: bold; margin-top:0; color:white;">
+                                3. FULL THROTTLE (3.0 POINTS)
+                            </button>
+                            <div id="train-info-2" class="info" style="text-align:center;">-</div>
+                        </div>
+                    </div>
+                    
+                    <div id="train-status" style="text-align:center; margin-top:10px; font-weight:bold; height:20px; font-size: 0.9em; color:#00e676;">Press and hold the buttons to perform the measurements.</div>
+                </div>
             </div>
         </div>
         
         <div id="doppler" class="content">
-            <div class="card" style="padding:6px 8px;">
-                <div class="stats" style="margin-bottom:4px;">
-                    <div class="stat-item">Max Speed<br><span id="doppler-max-speed" class="stat-value">0 km/h</span></div>
-                    <div class="stat-item">Center Freq<br><span id="doppler-center-freq" class="stat-value">0 Hz</span></div>
-                </div>
-                <div class="chart-container" style="height:260px;">
-                    <div class="chart-box" style="height:260px;">
-                        <canvas id="dopplerChart"></canvas>
+            <div class="tablet-grid-2">
+                <div class="card" style="padding:6px 8px;">
+                    <div class="stats" style="margin-bottom:4px;">
+                        <div class="stat-item">Max Speed<br><span id="doppler-max-speed" class="stat-value">0 km/h</span></div>
+                        <div class="stat-item">Center Freq<br><span id="doppler-center-freq" class="stat-value">0 Hz</span></div>
+                    </div>
+                    <div class="chart-container">
+                        <div class="chart-box">
+                            <canvas id="dopplerChart"></canvas>
+                        </div>
                     </div>
                 </div>
-            </div>
-            <div class="card">
-                <h3 style="margin:0 0 10px 0; color:#2196F3; font-size: 1em;">Speed Calculator</h3>
-                <div class="form-group">
-                    <label>Model distance (m)</label>
-                    <input type="number" id="dop-dist" value="100" onchange="calculateDopplerSpeed()">
+                <div class="card">
+                    <h3 style="margin:0 0 10px 0; color:#2196F3; font-size: 1em;">Speed Calculator</h3>
+                    <div class="form-group">
+                        <label>Model distance (m)</label>
+                        <input type="number" id="dop-dist" value="100" onchange="calculateDopplerSpeed()">
+                    </div>
+                    <div class="info">Estimated distance of the closest point (CPA).</div>
                 </div>
-                <div class="info">Estimated distance of the closest point (CPA).</div>
             </div>
         </div>
 
         <div id="network" class="content">
-            <div class="card">
-                <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">WiFi Client (Internet)</h3>
-                <div id="sta-info" class="info" style="color:#eee; line-height:1.6;">-</div>
-                <button id="retry-wifi-btn" class="btn" onclick="retryWifi()" style="display:none; background:#2196F3; margin-top:10px;">Retry connection</button>
-            </div>
-            <div class="card">
-                <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Cloud Sync Diagnostics (Supabase)</h3>
-                <div id="cloud-diag-info" class="info" style="color:#eee; line-height:1.6; font-size:0.9em;">-</div>
-                <button id="test-cloud-btn" class="btn" onclick="testCloudConnection()" style="background:#2196F3; margin-top:10px; font-size:0.9em; padding:8px;">Test Cloud Connection</button>
-            </div>
-            <div class="card">
-                <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Access Point (Internal)</h3>
-                <div id="ap-info" class="info" style="color:#eee; line-height:1.6;">-</div>
-                <div id="ap-clients" style="margin-top:10px; font-size:0.9em; color:#aaa;"></div>
-            </div>
-            <div class="card" style="border: 1px solid #333; font-size: 0.85em;">
-                <h3 style="color: #00e676; margin-top: 0; font-size: 1.1em;">System Information</h3>
-                <div style="display: flex; flex-direction: column; gap: 5px; color: #bbb;">
-                    <div>Remote Controller: <span id="sys-remote-status-net-admin" style="color: #eee;">-</span></div>
-                    <div>Free RAM: <span id="sys-heap-net-admin" style="color: #eee;">-</span> KB</div>
-                    <div>Total PSRAM: <span id="sys-psram-total-net-admin" style="color: #eee;">-</span> KB</div>
-                    <div>Free PSRAM: <span id="sys-psram-free-net-admin" style="color: #eee;">-</span> KB</div>
-                    <div>CPU Load: <span id="sys-cpu-net-admin" style="color: #eee;">-</span> %</div>
+            <div class="tablet-grid-2">
+                <div class="card">
+                    <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">WiFi Client (Internet)</h3>
+                    <div id="sta-info" class="info" style="color:#eee; line-height:1.6;">-</div>
+                    <button id="retry-wifi-btn" class="btn" onclick="retryWifi()" style="display:none; background:#2196F3; margin-top:10px;">Retry connection</button>
+                </div>
+                <div class="card">
+                    <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Cloud Sync Diagnostics (Supabase)</h3>
+                    <div id="cloud-diag-info" class="info" style="color:#eee; line-height:1.6; font-size:0.9em;">-</div>
+                    <button id="test-cloud-btn" class="btn" onclick="testCloudConnection()" style="background:#2196F3; margin-top:10px; font-size:0.9em; padding:8px;">Test Cloud Connection</button>
+                </div>
+                <div class="card">
+                    <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Access Point (Internal)</h3>
+                    <div id="ap-info" class="info" style="color:#eee; line-height:1.6;">-</div>
+                    <div id="ap-clients" style="margin-top:10px; font-size:0.9em; color:#aaa;"></div>
+                </div>
+                <div class="card">
+                    <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">🎮 Remote Controller (ESP-NOW)</h3>
+                    <div id="remote-diag-info" class="info" style="color:#eee; line-height:1.6; font-size:0.9em;">-</div>
+                    <div id="remote-buttons-visual" style="margin-top:10px; display:flex; gap:8px;">
+                        <div id="rc-btn-start" style="flex:1; text-align:center; padding:8px 4px; border-radius:6px; background:#222; border:1px solid #444; color:#666; font-weight:bold; font-size:0.85em; transition: all 0.2s ease;">START</div>
+                        <div id="rc-btn-pause" style="flex:1; text-align:center; padding:8px 4px; border-radius:6px; background:#222; border:1px solid #444; color:#666; font-weight:bold; font-size:0.85em; transition: all 0.2s ease;">PAUSE</div>
+                        <div id="rc-btn-stop" style="flex:1; text-align:center; padding:8px 4px; border-radius:6px; background:#222; border:1px solid #444; color:#666; font-weight:bold; font-size:0.85em; transition: all 0.2s ease;">STOP</div>
+                    </div>
+                </div>
+                <div class="card" style="border: 1px solid #333; font-size: 0.85em;">
+                    <h3 style="color: #00e676; margin-top: 0; font-size: 1.1em;">System Information</h3>
+                    <div style="display: flex; flex-direction: column; gap: 5px; color: #bbb;">
+                        <div>Remote Controller: <span id="sys-remote-status-net-admin" style="color: #eee;">-</span></div>
+                        <div>Free RAM: <span id="sys-heap-net-admin" style="color: #eee;">-</span> KB</div>
+                        <div>Total PSRAM: <span id="sys-psram-total-net-admin" style="color: #eee;">-</span> KB</div>
+                        <div>Free PSRAM: <span id="sys-psram-free-net-admin" style="color: #eee;">-</span> KB</div>
+                        <div>CPU Load: <span id="sys-cpu-net-admin" style="color: #eee;">-</span> %</div>
+                    </div>
                 </div>
             </div>
-            <div class="card">
+            <div class="card" style="margin-top:10px;">
                 <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Recent Visitors</h3>
                 <div id="visitor-log" style="font-size:0.85em; color:#bbb;"></div>
             </div>
@@ -974,136 +1003,138 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         <div id="config" class="content">
             <div class="card">
                 <form id="configForm">
-                    <div class="form-group">
-                        <label>Measurement length (seconds)</label>
-                        <input type="number" name="duration_sec" id="f-dur">
-                    </div>
-                    <div class="form-group">
-                        <label>Exchange Rate (dB / doubling)</label>
-                        <select name="exchange_rate" id="f-exch">
-                            <option value="3">3.0 (Strict)</option>
-                            <option value="4">4.0</option>
-                            <option value="5">5.0</option>
-                            <option value="6">6.0 (Linear)</option>
-                        </select>
-                    </div>
-                    <div class="form-group">
-                        <label>
-                            <input type="checkbox" name="show_indicator" id="f-ind" style="width: auto;"> Dual Mode LED Display (Score & Live Noise Level)
-                        </label>
-                        <div class="info">Ha be van kapcsolva (Dual Mode): a fizikai 7-szegmenses LED kijelző mérés közben felváltva mutatja a hátralévő pontszámot (10 mp) és a pillanatnyi zajszint skáláját (30 mp). Ha ki van kapcsolva: folyamatosan csak a hátralévő pontszámot / visszaszámlálót jelzi ki.</div>
-                    </div>
-                    <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
-                    <div style="color: #00e676; font-weight: bold; margin-bottom: 10px;">Engine Sound Filter (FFT)</div>
-                    <div class="form-group">
-                        <label>Minimum Frequency (Hz)</label>
-                        <input type="number" name="min_freq" id="f-minf" min="20" max="8000">
-                    </div>
-                    <div class="form-group">
-                        <label>Maximum Frequency (Hz)</label>
-                        <input type="number" name="max_freq" id="f-maxf" min="20" max="8000">
-                    </div>
-                    <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
-                    <div style="color: #00e676; font-weight: bold; margin-bottom: 10px;">RPM Measurement</div>
-                    <div class="form-group">
-                        <label>Measurement Mode</label>
-                        <select name="rpm_mode" id="f-rpm-m">
-                            <option value="0">Disabled</option>
-                            <option value="1">Propeller-based</option>
-                            <option value="2">Engine (combustion) based</option>
-                        </select>
-                    </div>
-                    <div class="form-group">
-                        <label>Number of Propeller Blades</label>
-                        <input type="number" name="prop_blades" id="f-rpm-pb" min="1" max="5">
-                    </div>
-                    <div class="form-group">
-                        <label>Number of Cylinders</label>
-                        <input type="number" name="engine_cylinders" id="f-rpm-ec" min="1" max="12">
-                    </div>
-                    <div class="form-group">
-                        <label>Stroke (2/4)</label>
-                        <select name="engine_strokes" id="f-rpm-es">
-                            <option value="2">2-stroke</option>
-                            <option value="4">4-stroke</option>
-                        </select>
-                    </div>
-                    <div class="form-group">
-                        <label>Maximum RPM Limit (RPM, default: 10000)</label>
-                        <input type="number" name="max_rpm_limit" id="f-rpm-max" min="1000" max="25000" step="500">
-                    </div>
-                    <div class="form-group" style="margin-top: 10px;">
-                        <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
-                            <input type="checkbox" name="hps_enabled" id="f-rpm-hps" style="width:auto; margin:0;">
-                            <span>Enable Harmonic Comb (HPS) Music & Noise Filter</span>
-                        </label>
-                    </div>
-                    <div class="info" style="margin-top:-5px; margin-bottom:15px; font-size:0.8em; color:#888;">
-                        HPS szűrő: Több harmonikus egyidejű szorzatával kiszűri a hangos zenét, dobokat és a nem motor-eredetű zajokat (Freestyle kűrhöz ajánlott). Kikapcsolva hagyományos csúcskeresést használ.
-                    </div>
-                    <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
-                    <div style="color: #2196F3; font-weight: bold; margin-bottom: 10px;">Advanced Operational Settings</div>
-                    <div class="form-group" style="display:flex; align-items:center; gap:10px;">
-                        <input type="checkbox" name="auto_increment_pilot" id="f-auto-inc-plt" style="width:auto; margin:0;">
-                        <label for="f-auto-inc-plt" style="margin:0;">Auto-increment Pilot Number on Start (Sorszám automatikus léptetése)</label>
-                    </div>
-                    <div class="info" style="margin-top:-5px; margin-bottom:15px; font-size:0.8em; color:#888;">Ha aktív, a mérés indításakor a sorszám automatikusan növekszik (+1) a beállított értéktől, amennyiben a pilóták fülön nem módosult manuálisan.</div>
-                    <div class="form-group">
-                        <label>Data Upload Mode</label>
-                        <select name="upload_mode" id="f-up-mode">
-                            <option value="0">Automatic (after measurement)</option>
-                            <option value="1">Manual (only on request)</option>
-                        </select>
-                    </div>
-                    <div class="form-group">
-                        <label>Auto-Reset to Ready State (seconds, 0=Off)</label>
-                        <input type="number" name="auto_back_sec" id="f-back-sec" min="0" max="3600">
-                    </div>
-                    <div class="form-group">
-                        <label>Sudden Noise Pause Multiplier (10s baseline, 0=Off, default: 4.0)</label>
-                        <input type="number" name="noise_multiplier" id="f-noise-mult" min="0" max="20" step="0.5">
-                    </div>
-                    <div class="info" style="margin-top:-5px; margin-bottom:15px; font-size:0.8em; color:#888;">
-                        Hirtelen zaj miatti szüneteltetés: Ha a mért motorzaj az utolsó 10 másodperc normál ingadozásának (max - min) N-szeresével kiugrik, a mérés szünetre áll. Csendes szobában (alacsony alapzaj esetén) és a mérés első 10 másodpercében automatikusan inaktív. 0 = kikapcsolva.
-                    </div>
-                    <div class="form-group" style="display:flex; align-items:center; gap:10px;">
-                        <input type="checkbox" name="has_button" id="f-has-btn" style="width:auto; margin:0;">
-                        <label for="f-has-btn" style="margin:0;">Physical Pushbutton Installed (GPIO 13)</label>
-                    </div>
-                    <div class="info" style="margin-top:-5px; margin-bottom:15px; font-size:0.8em; color:#888;">If disabled (default), physical button pin is ignored, preventing false triggers from floating pins.</div>
-                    <div class="form-group" style="display:flex; align-items:center; gap:10px;">
-                        <input type="checkbox" name="esp_now_enabled" id="f-espnow-en" style="width:auto; margin:0;">
-                        <label for="f-espnow-en" style="margin:0;">Enable Remote Controller (ESP-NOW)</label>
-                    </div>
-                    <div class="info" style="margin-top:-5px; margin-bottom:15px; font-size:0.8em; color:#888;">If disabled (default), only Web interface commands are accepted, preventing stray ESP-NOW packets from pausing.</div>
-                    <div class="form-group">
-                        <label>Buzzer Volume (0=Mute, 100=Max %)</label>
-                        <div style="display:flex; align-items:center; gap:10px;">
-                            <input type="range" name="buzzer_volume" id="f-buzz-vol" min="0" max="100" step="5" style="flex:1;" oninput="document.getElementById('f-buzz-vol-val').innerText = this.value + '%'" onchange="testBuzzerVolume(this.value)">
-                            <span style="min-width:45px; text-align:right; font-size:0.9em; color:#888;" id="f-buzz-vol-val">100%</span>
+                    <div class="form-grid-2">
+                        <div>
+                            <div class="form-group">
+                                <label>Measurement length (seconds)</label>
+                                <input type="number" name="duration_sec" id="f-dur">
+                            </div>
+                            <div class="form-group">
+                                <label>Exchange Rate (dB / doubling)</label>
+                                <select name="exchange_rate" id="f-exch">
+                                    <option value="3">3.0 (Strict)</option>
+                                    <option value="4">4.0</option>
+                                    <option value="5">5.0</option>
+                                    <option value="6">6.0 (Linear)</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label>
+                                    <input type="checkbox" name="show_indicator" id="f-ind" style="width: auto;"> Dual Mode LED Display (Score & Live Noise Level)
+                                </label>
+                                <div class="info">Ha be van kapcsolva (Dual Mode): a fizikai 7-szegmenses LED kijelző mérés közben felváltva mutatja a hátralévő pontszámot (10 mp) és a pillanatnyi zajszint skáláját (30 mp). Ha ki van kapcsolva: folyamatosan csak a hátralévő pontszámot / visszaszámlálót jelzi ki.</div>
+                            </div>
+                            <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
+                            <div style="color: #00e676; font-weight: bold; margin-bottom: 10px;">Engine Sound Filter (FFT)</div>
+                            <div class="form-group">
+                                <label>Minimum Frequency (Hz)</label>
+                                <input type="number" name="min_freq" id="f-minf" min="20" max="8000">
+                            </div>
+                            <div class="form-group">
+                                <label>Maximum Frequency (Hz)</label>
+                                <input type="number" name="max_freq" id="f-maxf" min="20" max="8000">
+                            </div>
+                            <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
+                            <div style="color: #00e676; font-weight: bold; margin-bottom: 10px;">RPM Measurement</div>
+                            <div class="form-group">
+                                <label>Measurement Mode</label>
+                                <select name="rpm_mode" id="f-rpm-m">
+                                    <option value="0">Disabled</option>
+                                    <option value="1">Propeller-based</option>
+                                    <option value="2">Engine (combustion) based</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label>Number of Propeller Blades</label>
+                                <input type="number" name="prop_blades" id="f-rpm-pb" min="1" max="5">
+                            </div>
+                            <div class="form-group">
+                                <label>Number of Cylinders</label>
+                                <input type="number" name="engine_cylinders" id="f-rpm-ec" min="1" max="12">
+                            </div>
+                            <div class="form-group">
+                                <label>Stroke (2/4)</label>
+                                <select name="engine_strokes" id="f-rpm-es">
+                                    <option value="2">2-stroke</option>
+                                    <option value="4">4-stroke</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label>Maximum RPM Limit (RPM, default: 10000)</label>
+                                <input type="number" name="max_rpm_limit" id="f-rpm-max" min="1000" max="25000" step="500">
+                            </div>
+                            <div class="form-group" style="margin-top: 10px;">
+                                <label style="display:flex; align-items:center; gap:8px; cursor:pointer;">
+                                    <input type="checkbox" name="hps_enabled" id="f-rpm-hps" style="width:auto; margin:0;">
+                                    <span>Enable Harmonic Comb (HPS) Music & Noise Filter</span>
+                                </label>
+                            </div>
+                            <div class="info" style="margin-top:-5px; margin-bottom:15px; font-size:0.8em; color:#888;">
+                                HPS szűrő: Több harmonikus egyidejű szorzatával kiszűri a hangos zenét, dobokat és a nem motor-eredetű zajokat (Freestyle kűrhöz ajánlott). Kikapcsolva hagyományos csúcskeresést használ.
+                            </div>
+                        </div>
+
+                        <div>
+                            <div style="color: #2196F3; font-weight: bold; margin-bottom: 10px;">Advanced Operational Settings</div>
+                            <div class="form-group" style="display:flex; align-items:center; gap:10px;">
+                                <input type="checkbox" name="auto_increment_pilot" id="f-auto-inc-plt" style="width:auto; margin:0;">
+                                <label for="f-auto-inc-plt" style="margin:0;">Auto-increment Pilot Number on Start</label>
+                            </div>
+                            <div class="info" style="margin-top:-5px; margin-bottom:15px; font-size:0.8em; color:#888;">Ha aktív, a mérés indításakor a sorszám automatikusan növekszik (+1) a beállított értéktől.</div>
+                            <div class="form-group">
+                                <label>Data Upload Mode</label>
+                                <select name="upload_mode" id="f-up-mode">
+                                    <option value="0">Automatic (after measurement)</option>
+                                    <option value="1">Manual (only on request)</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label>Auto-Reset to Ready State (seconds, 0=Off)</label>
+                                <input type="number" name="auto_back_sec" id="f-back-sec" min="0" max="3600">
+                            </div>
+                            <div class="form-group">
+                                <label>Sudden Noise Pause Multiplier (10s baseline, 0=Off, default: 4.0)</label>
+                                <input type="number" name="noise_multiplier" id="f-noise-mult" min="0" max="20" step="0.5">
+                            </div>
+                            <div class="info" style="margin-top:-5px; margin-bottom:15px; font-size:0.8em; color:#888;">
+                                Hirtelen zaj miatti szüneteltetés: Ha a mért motorzaj az utolsó 10 másodperc normál ingadozásának N-szeresével kiugrik, a mérés szünetre áll.
+                            </div>
+                            <div class="form-group" style="display:flex; align-items:center; gap:10px;">
+                                <input type="checkbox" name="has_button" id="f-has-btn" style="width:auto; margin:0;">
+                                <label for="f-has-btn" style="margin:0;">Physical Pushbutton Installed (GPIO 13)</label>
+                            </div>
+                            <div class="form-group" style="display:flex; align-items:center; gap:10px;">
+                                <input type="checkbox" name="esp_now_enabled" id="f-espnow-en" style="width:auto; margin:0;">
+                                <label for="f-espnow-en" style="margin:0;">Enable Remote Controller (ESP-NOW)</label>
+                            </div>
+                            <div class="form-group">
+                                <label>Buzzer Volume (0=Mute, 100=Max %)</label>
+                                <div style="display:flex; align-items:center; gap:10px;">
+                                    <input type="range" name="buzzer_volume" id="f-buzz-vol" min="0" max="100" step="5" style="flex:1;" oninput="document.getElementById('f-buzz-vol-val').innerText = this.value + '%'" onchange="testBuzzerVolume(this.value)">
+                                    <span style="min-width:45px; text-align:right; font-size:0.9em; color:#888;" id="f-buzz-vol-val">100%</span>
+                                </div>
+                            </div>
+                            <div class="form-group" style="display:flex; align-items:center; gap:10px;">
+                                <input type="checkbox" name="wind_filter_enabled" id="f-wind-en" style="width:auto; margin:0;">
+                                <label for="f-wind-en" style="margin:0;">Enable Enhanced Wind Filtering</label>
+                            </div>
+                            <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
+                            <div style="color: #00e676; font-weight: bold; margin-bottom: 10px;">Auto Start / Auto Stop by Noise Level</div>
+                            <div class="form-group" style="display:flex; align-items:center; gap:10px;">
+                                <input type="checkbox" name="auto_start_stop_enabled" id="f-asst-en" style="width:auto; margin:0;">
+                                <label for="f-asst-en" style="margin:0;">Enable Noise-Level Auto Start / Auto Stop</label>
+                            </div>
+                            <div class="form-group">
+                                <label>Auto-Stop dB Threshold (if &lt; X dB for 30s, default: 65 dB)</label>
+                                <input type="number" name="auto_stop_db" id="f-astop-db" min="35" max="110" step="1">
+                            </div>
+                            <div class="form-group">
+                                <label>Auto-Start dB Threshold (if &gt; Y dB for 10s, default: 80 dB)</label>
+                                <input type="number" name="auto_start_db" id="f-astart-db" min="40" max="120" step="1">
+                            </div>
                         </div>
                     </div>
-                    <div class="form-group" style="display:flex; align-items:center; gap:10px;">
-                        <input type="checkbox" name="wind_filter_enabled" id="f-wind-en" style="width:auto; margin:0;">
-                        <label for="f-wind-en" style="margin:0;">Enable Enhanced Wind Filtering</label>
-                    </div>
-                    <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
-                    <div style="color: #00e676; font-weight: bold; margin-bottom: 10px;">Auto Start / Auto Stop by Noise Level</div>
-                    <div class="form-group" style="display:flex; align-items:center; gap:10px;">
-                        <input type="checkbox" name="auto_start_stop_enabled" id="f-asst-en" style="width:auto; margin:0;">
-                        <label for="f-asst-en" style="margin:0;">Enable Noise-Level Auto Start / Auto Stop</label>
-                    </div>
-                    <div class="info" style="margin-top:-5px; margin-bottom:15px; font-size:0.8em; color:#888;">
-                        Automatikus leállítás és indítás: Ha a zajszint 30 másodpercig az Auto-Stop küszöb alá esik (motor leállt / csend), a mérés automatikusan leáll. Ha ezt követően 10 másodpercig az Auto-Start küszöb fölé emelkedik (motor felpörgött), a mérés automatikusan újraindul.
-                    </div>
-                    <div class="form-group">
-                        <label>Auto-Stop dB Threshold (if &lt; X dB for 30s, default: 65 dB)</label>
-                        <input type="number" name="auto_stop_db" id="f-astop-db" min="35" max="110" step="1">
-                    </div>
-                    <div class="form-group">
-                        <label>Auto-Start dB Threshold (if &gt; Y dB for 10s, default: 80 dB)</label>
-                        <input type="number" name="auto_start_db" id="f-astart-db" min="40" max="120" step="1">
-                    </div>
+
                     <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
                     <div style="color: #2196F3; font-weight: bold; margin-bottom: 10px;">Intelligent Engine Recognition (Auto-Pause)</div>
                     <div class="form-group" style="display:flex; align-items:center; gap:10px;">
@@ -1116,62 +1147,74 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                         <div style="text-align:right; font-size:0.8em; color:#888;" id="f-ap-sens-val">50</div>
                     </div>
                     <div class="info">If enabled, the device will automatically learn the engine sound at the start of each measurement and pause if it detects a different profile later.</div>
+                    
                     <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
                     <div style="color: #ff9800; font-weight: bold; margin-bottom: 10px;">Trained Measurement Points (Manual Correction)</div>
-                    <div class="form-group">
-                        <label>Point 1 (9.5) RMS Value</label>
-                        <input type="number" name="t_rms_0" id="f-trms0">
-                    </div>
-                    <div class="form-group">
-                        <label>Point 2 (6.0) RMS Value</label>
-                        <input type="number" name="t_rms_1" id="f-trms1">
-                    </div>
-                    <div class="form-group">
-                        <label>Point 3 (3.0) RMS Value</label>
-                        <input type="number" name="t_rms_2" id="f-trms2">
-                    </div>
-                    <div class="info">Caution: Modifying these values directly affects the measurement curve! Change only if you know what you are doing.</div>
-                    <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
-                    <button type="button" class="btn btn-save" onclick="saveConfig()">Save Settings</button>
-                    <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
-                    <div style="color: #f44336; font-weight: bold; margin-bottom: 10px;">System Parameters</div>
-                    <div class="form-group">
-                        <label>Admin Access Password</label>
-                        <input type="password" name="admin_pass" id="f-apass">
-                    </div>
-                    <div class="form-group">
-                        <label>Device Access Point (AP) Name</label>
-                        <input type="text" name="ap_ssid" id="f-ap_ssid">
-                    </div>
-                    <div class="form-group">
-                        <label>Device Access Point (AP) Password</label>
-                        <input type="password" name="ap_pass" id="f-ap_pass">
-                    </div>
-                    <div class="form-group">
-                        <label>WiFi Network (Client) SSID</label>
-                        <div style="display:flex; gap:5px;">
-                            <input type="text" name="wifi_ssid" id="f-wssid" list="wifi-list">
-                            <button type="button" onclick="scanWifi()" style="width:auto; padding:5px 10px; margin:0; font-size:0.8em; background:#2196F3; color:white;">Scan</button>
+                    <div class="tablet-grid-3">
+                        <div class="form-group">
+                            <label>Point 1 (9.5) RMS</label>
+                            <input type="number" name="t_rms_0" id="f-trms0">
+                        </div>
+                        <div class="form-group">
+                            <label>Point 2 (6.0) RMS</label>
+                            <input type="number" name="t_rms_1" id="f-trms1">
+                        </div>
+                        <div class="form-group">
+                            <label>Point 3 (3.0) RMS</label>
+                            <input type="number" name="t_rms_2" id="f-trms2">
                         </div>
                     </div>
-                    <div class="form-group">
-                        <label>WiFi Network (Client) Password</label>
-                        <input type="password" name="wifi_pass" id="f-wpass">
-                    </div>
-                    <div class="form-group">
-                        <label>WiFi Hotspot (Fallback) SSID</label>
-                        <div style="display:flex; gap:5px;">
-                            <input type="text" name="fallback_ssid" id="f-fssid" list="wifi-list">
-                            <button type="button" onclick="scanWifi()" style="width:auto; padding:5px 10px; margin:0; font-size:0.8em; background:#2196F3; color:white;">Scan</button>
+                    
+                    <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
+                    <div style="color: #f44336; font-weight: bold; margin-bottom: 10px;">System & Network Parameters</div>
+                    <div class="form-grid-2">
+                        <div>
+                            <div class="form-group">
+                                <label>Admin Access Password</label>
+                                <input type="password" name="admin_pass" id="f-apass">
+                            </div>
+                            <div class="form-group">
+                                <label>Device Access Point (AP) Name</label>
+                                <input type="text" name="ap_ssid" id="f-ap_ssid">
+                            </div>
+                            <div class="form-group">
+                                <label>Device Access Point (AP) Password</label>
+                                <input type="password" name="ap_pass" id="f-ap_pass">
+                            </div>
+                            <div class="form-group">
+                                <label>Device ID</label>
+                                <input type="text" name="device_id" id="f-devid">
+                            </div>
+                        </div>
+                        <div>
+                            <div class="form-group">
+                                <label>WiFi Network (Client) SSID</label>
+                                <div style="display:flex; gap:5px;">
+                                    <input type="text" name="wifi_ssid" id="f-wssid" list="wifi-list">
+                                    <button type="button" onclick="scanWifi()" style="width:auto; padding:5px 10px; margin:0; font-size:0.8em; background:#2196F3; color:white;">Scan</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label>WiFi Network (Client) Password</label>
+                                <input type="password" name="wifi_pass" id="f-wpass">
+                            </div>
+                            <div class="form-group">
+                                <label>WiFi Hotspot (Fallback) SSID</label>
+                                <div style="display:flex; gap:5px;">
+                                    <input type="text" name="fallback_ssid" id="f-fssid" list="wifi-list">
+                                    <button type="button" onclick="scanWifi()" style="width:auto; padding:5px 10px; margin:0; font-size:0.8em; background:#2196F3; color:white;">Scan</button>
+                                </div>
+                            </div>
+                            <div class="form-group">
+                                <label>WiFi Hotspot (Fallback) Password</label>
+                                <input type="password" name="fallback_pass" id="f-fpass">
+                            </div>
+                            <div style="margin: 5px 0 15px 0;">
+                                <button type="button" class="btn retry-wifi-btn" onclick="retryWifi()" style="background:#2196F3; font-size:0.85em; padding:8px 12px; margin:0; width:auto;">WiFi Újracsatlakozás indítása</button>
+                            </div>
                         </div>
                     </div>
-                    <div class="form-group">
-                        <label>WiFi Hotspot (Fallback) Password</label>
-                        <input type="password" name="fallback_pass" id="f-fpass">
-                    </div>
-                    <div style="margin: 5px 0 15px 0;">
-                        <button type="button" class="btn retry-wifi-btn" onclick="retryWifi()" style="background:#2196F3; font-size:0.85em; padding:8px 12px; margin:0; width:auto;">WiFi Újracsatlakozás indítása</button>
-                    </div>
+                    
                     <div class="form-group">
                         <label>Supabase REST URL</label>
                         <input type="text" name="supabase_url" id="f-surl">
@@ -1180,12 +1223,12 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                         <label>Supabase Anon/API Key</label>
                         <input type="password" name="supabase_key" id="f-skey">
                     </div>
-                    <div class="form-group">
-                        <label>Device ID</label>
-                        <input type="text" name="device_id" id="f-devid">
-                    </div>
+                    
                     <datalist id="wifi-list"></datalist>
-                    <button type="button" class="btn btn-save" style="background: #f44336;" onclick="saveConfig()">System Save</button>
+                    <div class="btn-group" style="margin-top:15px;">
+                        <button type="button" class="btn btn-save" style="background: #2196F3; margin-top:0;" onclick="saveConfig()">Save Settings</button>
+                        <button type="button" class="btn btn-save" style="background: #f44336; margin-top:0;" onclick="saveConfig()">System Save</button>
+                    </div>
                 </form>
 
                 <div class="card" style="margin-top: 30px; border: 1px solid #333; font-size: 0.85em;">
@@ -1241,9 +1284,9 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     }
                 });
                 
+                if (id === 'live' && typeof redrawCharts === 'function') setTimeout(redrawCharts, 50);
                 if (id === 'config' && typeof fetchConfig === 'function') fetchConfig();
                 if (id === 'history' && typeof fetchHistory === 'function') fetchHistory();
-                if (id === 'pilots' && typeof fetchPilot === 'function') fetchPilot();
             } catch (e) {
                 logDbg("showTab hiba: " + e, true);
             }
@@ -1273,7 +1316,7 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         }
 
         let configData = { reference_rms: 30000, background_rms: 500, min_freq: 100, max_freq: 5000 };
-        let chartMode = 'rms'; // 'rms' vagy 'db'
+        let chartMode = 'db'; // 'db' (alapértelmezett logaritmikus) vagy 'rms'
         let lastCurveData = null, lastRemData = null, lastStep = 1, lastPausedData = null, lastFreqData = null;
         let activeHistData = null, activeCompareDataA = null, activeCompareDataB = null;
 
@@ -1320,6 +1363,8 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             }
             if (lastCurveData) {
                 drawChart('rmsChart', lastCurveData, lastRemData, lastStep, lastPausedData, lastFreqData);
+            } else {
+                drawChart('rmsChart', [], [], 1, [], []);
             }
             if (activeHistData && activeHistData.curve) {
                 drawChart('histChart', activeHistData.curve, activeHistData.remaining_curve, activeHistData.step || 1, activeHistData.paused_curve, activeHistData.freq_curve);
@@ -1338,45 +1383,24 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             const ctx = canvas.getContext('2d');
             const dpr = window.devicePixelRatio || 1;
             const clientW = canvas.clientWidth || (canvas.parentElement ? canvas.parentElement.clientWidth : 0) || 300;
-            const clientH = canvas.clientHeight || (canvas.parentElement ? canvas.parentElement.clientHeight : 0) || 260;
-            canvas.width = clientW * dpr;
-            canvas.height = clientH * dpr;
+            const clientH = canvas.clientHeight || (canvas.parentElement ? canvas.parentElement.clientHeight : 0) || 300;
+            if (canvas.width !== Math.round(clientW * dpr) || canvas.height !== Math.round(clientH * dpr)) {
+                canvas.width = Math.round(clientW * dpr);
+                canvas.height = Math.round(clientH * dpr);
+            }
+            ctx.save();
             ctx.scale(dpr, dpr);
             ctx.clearRect(0, 0, clientW, clientH);
-            const padding = { top: 20, right: 10, bottom: 30, left: 45 };
+            
+            const padding = { top: 20, right: 15, bottom: 28, left: 45 };
             const graphWidth = clientW - padding.left - padding.right;
             const graphHeight = clientH - padding.top - padding.bottom;
-            if (graphWidth <= 0 || graphHeight <= 0) return;
-            if (!data || data.length === 0) return;
-
-            const stepX = (data.length > 1) ? (graphWidth / (data.length - 1)) : graphWidth;
-            const getX = (i) => padding.left + (data.length > 1 ? i * stepX : graphWidth / 2);
-
-            // Szünetek kirajzolása a háttérre
-            if (pausedData && pausedData.length > 0) {
-                ctx.fillStyle = 'rgba(200, 200, 200, 0.2)';
-                let inPause = false;
-                let startX = 0;
-                for (let i = 0; i < pausedData.length; i++) {
-                    if (pausedData[i] && !inPause) {
-                        inPause = true;
-                        startX = getX(i);
-                    } else if (!pausedData[i] && inPause) {
-                        inPause = false;
-                        let endX = getX(i);
-                        ctx.fillRect(startX, padding.top, endX - startX, graphHeight);
-                        ctx.strokeStyle = 'rgba(150, 150, 150, 0.5)';
-                        ctx.setLineDash([2, 2]);
-                        ctx.beginPath(); ctx.moveTo(startX, padding.top); ctx.lineTo(startX, padding.top + graphHeight); ctx.stroke();
-                        ctx.beginPath(); ctx.moveTo(endX, padding.top); ctx.lineTo(endX, padding.top + graphHeight); ctx.stroke();
-                        ctx.setLineDash([]);
-                    }
-                }
-                if (inPause) {
-                    let endX = getX(pausedData.length - 1);
-                    ctx.fillRect(startX, padding.top, endX - startX, graphHeight);
-                }
+            if (graphWidth <= 0 || graphHeight <= 0) {
+                ctx.restore();
+                return;
             }
+
+            const isDataEmpty = (!data || data.length === 0);
 
             // --- dB SPL NÉZET ---
             if (chartMode === 'db') {
@@ -1384,39 +1408,74 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 const maxDb = 120;
                 const getYDb = (db) => padding.top + graphHeight - ((db - minDb) * (graphHeight / (maxDb - minDb)));
 
-                ctx.strokeStyle = '#333'; ctx.lineWidth = 1; ctx.beginPath();
-                ctx.moveTo(padding.left, padding.top); ctx.lineTo(padding.left, padding.top + graphHeight);
-                ctx.lineTo(padding.left + graphWidth, padding.top + graphHeight); ctx.stroke();
-                ctx.fillStyle = '#888'; ctx.font = '10px sans-serif'; ctx.textAlign = 'right';
-                [120, 100, 80, 60, 40].forEach(d => {
+                // Rács és skála
+                ctx.strokeStyle = '#282828'; ctx.lineWidth = 1;
+                [40, 60, 80, 100, 120].forEach(d => {
                     const y = getYDb(d);
-                    ctx.fillText(d + 'dB', padding.left - 4, y + 4);
-                    ctx.strokeStyle = '#222'; ctx.beginPath(); ctx.moveTo(padding.left, y); ctx.lineTo(padding.left + graphWidth, y); ctx.stroke();
+                    ctx.fillStyle = '#888'; ctx.font = '11px sans-serif'; ctx.textAlign = 'right';
+                    ctx.fillText(d + 'dB', padding.left - 5, y + 4);
+                    ctx.beginPath(); ctx.moveTo(padding.left, y); ctx.lineTo(padding.left + graphWidth, y); ctx.stroke();
                 });
-                ctx.textAlign = 'center';
-                const totalSec = (data.length * 100 * (step || 1)) / 1000; 
-                ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
+
+                ctx.strokeStyle = '#444'; ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(padding.left, padding.top); ctx.lineTo(padding.left, padding.top + graphHeight);
+                ctx.lineTo(padding.left + graphWidth, padding.top + graphHeight);
+                ctx.stroke();
+
+                // Időtengely
+                const totalSec = isDataEmpty ? 60 : Math.max(10, Math.ceil((data.length * 100 * (step || 1)) / 1000));
+                ctx.fillStyle = '#888'; ctx.font = '11px sans-serif'; ctx.textAlign = 'center';
+                ctx.fillText('0s', padding.left, padding.top + graphHeight + 18);
+                ctx.fillText((totalSec * 0.5).toFixed(0) + 's', padding.left + graphWidth * 0.5, padding.top + graphHeight + 18);
+                ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 18);
 
                 // Referencia vonal dB-ben
-                const refDb = rmsToDb(configData.reference_rms);
+                const refDb = configData.reference_rms ? rmsToDb(configData.reference_rms) : 94.0;
                 const refY = getYDb(refDb);
-                ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 5]);
+                ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
                 ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
-                ctx.fillStyle = '#f44336'; ctx.textAlign = 'left';
-                ctx.fillText('Ref: ' + Math.round(refDb) + 'dB', padding.left + 5, refY - 4);
+                ctx.fillStyle = '#f44336'; ctx.textAlign = 'left'; ctx.font = 'bold 11px sans-serif';
+                ctx.fillText('Ref: ' + Math.round(refDb) + ' dB', padding.left + 6, refY - 5);
 
                 // Alapzaj vonal dB-ben
-                const bgDb = rmsToDb(configData.background_rms);
+                const bgDb = configData.background_rms ? rmsToDb(configData.background_rms) : 48.0;
                 const bgY = getYDb(bgDb);
-                ctx.strokeStyle = '#4caf50'; ctx.setLineDash([5, 5]);
+                ctx.strokeStyle = '#4caf50'; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
                 ctx.beginPath(); ctx.moveTo(padding.left, bgY); ctx.lineTo(padding.left + graphWidth, bgY); ctx.stroke();
+                ctx.fillStyle = '#4caf50'; ctx.textAlign = 'left'; ctx.font = '10px sans-serif';
+                ctx.fillText('Bg: ' + Math.round(bgDb) + ' dB', padding.left + 6, bgY - 4);
                 ctx.setLineDash([]);
 
-                // Halvány RPM görbe
+                if (isDataEmpty) {
+                    ctx.fillStyle = '#555'; ctx.font = 'italic 14px sans-serif'; ctx.textAlign = 'center';
+                    ctx.fillText('MÉRÉSRE KÉSZ — Nyomd meg a START MEASUREMENT gombot', padding.left + graphWidth / 2, padding.top + graphHeight / 2);
+                    ctx.restore();
+                    return;
+                }
+
+                const stepX = (data.length > 1) ? (graphWidth / (data.length - 1)) : graphWidth;
+                const getX = (i) => padding.left + (data.length > 1 ? i * stepX : graphWidth / 2);
+
+                // Szünetek
+                if (pausedData && pausedData.length > 0) {
+                    ctx.fillStyle = 'rgba(255, 152, 0, 0.15)';
+                    let inPause = false, startX = 0;
+                    for (let i = 0; i < pausedData.length; i++) {
+                        if (pausedData[i] && !inPause) { inPause = true; startX = getX(i); }
+                        else if (!pausedData[i] && inPause) {
+                            inPause = false; let endX = getX(i);
+                            ctx.fillRect(startX, padding.top, endX - startX, graphHeight);
+                        }
+                    }
+                    if (inPause) ctx.fillRect(startX, padding.top, getX(pausedData.length - 1) - startX, graphHeight);
+                }
+
+                // RPM görbe
                 if (freqData && freqData.length > 0 && configData.rpm_mode > 0) {
                     const blades = configData.prop_blades || 2;
                     const maxRpm = configData.max_rpm_limit || 10000;
-                    ctx.strokeStyle = 'rgba(33, 150, 243, 0.25)'; ctx.lineWidth = 1; ctx.setLineDash([2, 2]); ctx.beginPath();
+                    ctx.strokeStyle = 'rgba(33, 150, 243, 0.35)'; ctx.lineWidth = 1.5; ctx.setLineDash([3, 3]); ctx.beginPath();
                     let firstRpm = true;
                     freqData.forEach((f, i) => {
                         if (f > 0) {
@@ -1430,69 +1489,131 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     ctx.stroke(); ctx.setLineDash([]);
                 }
 
-                // dB SPL Hangnyomás görbe
-                ctx.strokeStyle = '#00e676'; ctx.lineWidth = 2; ctx.beginPath();
+                // Területkitöltés (Gradient)
+                if (data.length > 1) {
+                    const grad = ctx.createLinearGradient(0, padding.top, 0, padding.top + graphHeight);
+                    grad.addColorStop(0, 'rgba(0, 230, 118, 0.35)');
+                    grad.addColorStop(1, 'rgba(0, 230, 118, 0.02)');
+                    ctx.fillStyle = grad;
+                    ctx.beginPath();
+                    ctx.moveTo(getX(0), padding.top + graphHeight);
+                    data.forEach((v, i) => {
+                        const db = rmsToDb(v);
+                        ctx.lineTo(getX(i), getYDb(db));
+                    });
+                    ctx.lineTo(getX(data.length - 1), padding.top + graphHeight);
+                    ctx.closePath();
+                    ctx.fill();
+                }
+
+                // dB SPL Hangnyomás főkörvonal
+                ctx.strokeStyle = '#00e676'; ctx.lineWidth = 2.5; ctx.beginPath();
                 data.forEach((v, i) => { 
                     const db = rmsToDb(v);
-                    const x = getX(i); 
-                    const y = getYDb(db); 
+                    const x = getX(i), y = getYDb(db); 
                     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); 
                 });
                 ctx.stroke();
 
+                // Aktuális mérési fej pont
+                if (data.length > 0) {
+                    const lastIdx = data.length - 1;
+                    const lastDb = rmsToDb(data[lastIdx]);
+                    const lx = getX(lastIdx), ly = getYDb(lastDb);
+                    ctx.fillStyle = '#00e676'; ctx.beginPath(); ctx.arc(lx, ly, 4, 0, Math.PI * 2); ctx.fill();
+                    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+                }
+
+                // Remaining pontszám görbe
                 if (remData && remData.length > 0) {
-                    ctx.strokeStyle = '#ff9800'; ctx.setLineDash([3, 3]); ctx.beginPath();
-                    remData.forEach((v, i) => { const x = getX(i); const y = padding.top + graphHeight - (v * (graphHeight / 10)); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+                    ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 1.8; ctx.setLineDash([4, 3]); ctx.beginPath();
+                    remData.forEach((v, i) => {
+                        const x = getX(i);
+                        const y = padding.top + graphHeight - (v * (graphHeight / 10));
+                        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                    });
                     ctx.stroke(); ctx.setLineDash([]);
                 }
+                ctx.restore();
                 return;
             }
 
             // --- RMS NÉZET ---
-            let maxRMS = configData.reference_rms * 1.1;
-            if (maxRMS < 1000) maxRMS = 1000;
-            for (let i = 0; i < data.length; i++) {
-                if (data[i] > maxRMS) maxRMS = data[i];
+            let maxRMS = (configData.reference_rms || 30000) * 1.15;
+            if (maxRMS < 2000) maxRMS = 2000;
+            if (data && data.length > 0) {
+                for (let i = 0; i < data.length; i++) {
+                    if (data[i] > maxRMS) maxRMS = data[i] * 1.1;
+                }
             }
             const getY = (v) => padding.top + graphHeight - (v * (graphHeight / maxRMS));
 
-            ctx.strokeStyle = '#333'; ctx.lineWidth = 1; ctx.beginPath();
+            // Rács és skála
+            ctx.strokeStyle = '#282828'; ctx.lineWidth = 1;
+            [0, 0.25, 0.5, 0.75, 1.0].forEach(ratio => {
+                const y = padding.top + graphHeight * (1.0 - ratio);
+                const val = Math.round(maxRMS * ratio);
+                ctx.fillStyle = '#888'; ctx.font = '11px sans-serif'; ctx.textAlign = 'right';
+                ctx.fillText(val > 9999 ? (val/1000).toFixed(0) + 'k' : val, padding.left - 5, y + 4);
+                ctx.beginPath(); ctx.moveTo(padding.left, y); ctx.lineTo(padding.left + graphWidth, y); ctx.stroke();
+            });
+
+            ctx.strokeStyle = '#444'; ctx.lineWidth = 1;
+            ctx.beginPath();
             ctx.moveTo(padding.left, padding.top); ctx.lineTo(padding.left, padding.top + graphHeight);
-            ctx.lineTo(padding.left + graphWidth, padding.top + graphHeight); ctx.stroke();
-            ctx.fillStyle = '#888'; ctx.font = '10px sans-serif'; ctx.textAlign = 'right';
-            ctx.fillText(Math.round(maxRMS), padding.left - 5, padding.top + 5); ctx.fillText('0', padding.left - 5, padding.top + graphHeight);
-            ctx.textAlign = 'center';
-            const totalSec = (data.length * 100 * (step || 1)) / 1000; 
-            ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
-            ctx.lineWidth = 1;
-            
-            // 3-pontos kalibrációs vonalak rajzolása
-            if (configData.trained_points) {
-                configData.trained_points.forEach((p, i) => {
-                    if (p.rms > 0) {
-                        const py = getY(p.rms);
-                        ctx.strokeStyle = ['#00e676', '#ff9800', '#f44336'][i];
-                        ctx.setLineDash([2, 2]);
-                        ctx.beginPath(); ctx.moveTo(padding.left, py); ctx.lineTo(padding.left + graphWidth, py); ctx.stroke();
-                        ctx.fillStyle = ctx.strokeStyle; ctx.textAlign = 'left';
-                        ctx.fillText([9.5, 6, 3][i] + ' pt', padding.left + 5, py - 5);
-                    }
-                });
-            } else {
-                const refY = getY(configData.reference_rms);
-                ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 5]);
-                ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
-            }
-            const bgY = getY(configData.background_rms);
-            ctx.strokeStyle = '#4caf50'; ctx.setLineDash([5, 5]);
+            ctx.lineTo(padding.left + graphWidth, padding.top + graphHeight);
+            ctx.stroke();
+
+            // Időtengely
+            const totalSec = isDataEmpty ? 60 : Math.max(10, Math.ceil((data.length * 100 * (step || 1)) / 1000));
+            ctx.fillStyle = '#888'; ctx.font = '11px sans-serif'; ctx.textAlign = 'center';
+            ctx.fillText('0s', padding.left, padding.top + graphHeight + 18);
+            ctx.fillText((totalSec * 0.5).toFixed(0) + 's', padding.left + graphWidth * 0.5, padding.top + graphHeight + 18);
+            ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 18);
+
+            // Referencia és alapzaj
+            const refY = getY(configData.reference_rms || 30000);
+            ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
+            ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
+            ctx.fillStyle = '#f44336'; ctx.textAlign = 'left'; ctx.font = 'bold 11px sans-serif';
+            ctx.fillText('Ref: ' + Math.round(configData.reference_rms || 30000), padding.left + 6, refY - 5);
+
+            const bgY = getY(configData.background_rms || 500);
+            ctx.strokeStyle = '#4caf50'; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
             ctx.beginPath(); ctx.moveTo(padding.left, bgY); ctx.lineTo(padding.left + graphWidth, bgY); ctx.stroke();
+            ctx.fillStyle = '#4caf50'; ctx.textAlign = 'left'; ctx.font = '10px sans-serif';
+            ctx.fillText('Bg: ' + Math.round(configData.background_rms || 500), padding.left + 6, bgY - 4);
             ctx.setLineDash([]);
-            
-            // Halvány RPM görbe
+
+            if (isDataEmpty) {
+                ctx.fillStyle = '#555'; ctx.font = 'italic 14px sans-serif'; ctx.textAlign = 'center';
+                ctx.fillText('MÉRÉSRE KÉSZ — Nyomd meg a START MEASUREMENT gombot', padding.left + graphWidth / 2, padding.top + graphHeight / 2);
+                ctx.restore();
+                return;
+            }
+
+            const stepX = (data.length > 1) ? (graphWidth / (data.length - 1)) : graphWidth;
+            const getX = (i) => padding.left + (data.length > 1 ? i * stepX : graphWidth / 2);
+
+            // Szünetek
+            if (pausedData && pausedData.length > 0) {
+                ctx.fillStyle = 'rgba(255, 152, 0, 0.15)';
+                let inPause = false, startX = 0;
+                for (let i = 0; i < pausedData.length; i++) {
+                    if (pausedData[i] && !inPause) { inPause = true; startX = getX(i); }
+                    else if (!pausedData[i] && inPause) {
+                        inPause = false; let endX = getX(i);
+                        ctx.fillRect(startX, padding.top, endX - startX, graphHeight);
+                    }
+                }
+                if (inPause) ctx.fillRect(startX, padding.top, getX(pausedData.length - 1) - startX, graphHeight);
+            }
+
+            // RPM görbe
             if (freqData && freqData.length > 0 && configData.rpm_mode > 0) {
                 const blades = configData.prop_blades || 2;
                 const maxRpm = configData.max_rpm_limit || 10000;
-                ctx.strokeStyle = 'rgba(33, 150, 243, 0.25)'; ctx.lineWidth = 1; ctx.setLineDash([2, 2]); ctx.beginPath();
+                ctx.strokeStyle = 'rgba(33, 150, 243, 0.35)'; ctx.lineWidth = 1.5; ctx.setLineDash([3, 3]); ctx.beginPath();
                 let firstRpm = true;
                 freqData.forEach((f, i) => {
                     if (f > 0) {
@@ -1506,14 +1627,44 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 ctx.stroke(); ctx.setLineDash([]);
             }
 
-            ctx.strokeStyle = '#4169e1'; ctx.lineWidth = 2; ctx.beginPath();
-            data.forEach((v, i) => { const x = getX(i); const y = getY(v); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+            // Területkitöltés
+            if (data.length > 1) {
+                const grad = ctx.createLinearGradient(0, padding.top, 0, padding.top + graphHeight);
+                grad.addColorStop(0, 'rgba(33, 150, 243, 0.35)');
+                grad.addColorStop(1, 'rgba(33, 150, 243, 0.02)');
+                ctx.fillStyle = grad;
+                ctx.beginPath();
+                ctx.moveTo(getX(0), padding.top + graphHeight);
+                data.forEach((v, i) => { ctx.lineTo(getX(i), getY(v)); });
+                ctx.lineTo(getX(data.length - 1), padding.top + graphHeight);
+                ctx.closePath();
+                ctx.fill();
+            }
+
+            // Fő RMS vonal
+            ctx.strokeStyle = '#2196F3'; ctx.lineWidth = 2.5; ctx.beginPath();
+            data.forEach((v, i) => { const x = getX(i), y = getY(v); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
             ctx.stroke();
+
+            // Aktuális pont
+            if (data.length > 0) {
+                const lastIdx = data.length - 1;
+                const lx = getX(lastIdx), ly = getY(data[lastIdx]);
+                ctx.fillStyle = '#2196F3'; ctx.beginPath(); ctx.arc(lx, ly, 4, 0, Math.PI * 2); ctx.fill();
+                ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+            }
+
+            // Remaining pontszám
             if (remData && remData.length > 0) {
-                ctx.strokeStyle = '#ff9800'; ctx.setLineDash([3, 3]); ctx.beginPath();
-                remData.forEach((v, i) => { const x = getX(i); const y = padding.top + graphHeight - (v * (graphHeight / 10)); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+                ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 1.8; ctx.setLineDash([4, 3]); ctx.beginPath();
+                remData.forEach((v, i) => {
+                    const x = getX(i);
+                    const y = padding.top + graphHeight - (v * (graphHeight / 10));
+                    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                });
                 ctx.stroke(); ctx.setLineDash([]);
             }
+            ctx.restore();
         }
 
         function drawSpectrum(canvasId, spectrum) {
@@ -1716,6 +1867,7 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 const refRms = (configData && configData.reference_rms && configData.reference_rms > 0) ? configData.reference_rms : 30000;
                 
                 const meterVal = document.getElementById('meter-val');
+                const meterValBadge = document.getElementById('meter-val-badge');
                 const meterFill = document.getElementById('meter-fill');
                 const meterRefLine = document.getElementById('meter-ref-line');
                 
@@ -1723,8 +1875,10 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     if (chartMode === 'db') {
                         const curDb = rmsToDb(curRms);
                         meterVal.innerText = Math.round(curDb) + 'dB';
+                        if (meterValBadge) meterValBadge.innerText = curDb.toFixed(1) + ' dB';
                     } else {
                         meterVal.innerText = curRms > 9999 ? (curRms/1000).toFixed(1) + 'k' : Math.round(curRms);
+                        if (meterValBadge) meterValBadge.innerText = (curRms > 9999 ? (curRms/1000).toFixed(1) + 'k' : Math.round(curRms)) + ' RMS';
                     }
                 }
                 if (meterFill && refRms > 0) {
@@ -1814,12 +1968,23 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                         }
                     }
                 }
+                updateRemoteDiagnostic({
+                    enabled: data.remote_enabled,
+                    connected: data.remote_connected,
+                    last_seen_sec: data.remote_last_seen_sec,
+                    paired_mac: data.remote_paired_mac,
+                    channel: data.remote_channel,
+                    last_button: data.remote_last_button,
+                    last_button_name: data.remote_last_button_name,
+                    last_button_ago_sec: data.remote_last_button_ago_sec
+                });
                 if (document.getElementById('sys-remote-status-net-admin')) {
                     if (!data.remote_enabled) {
                         document.getElementById('sys-remote-status-net-admin').innerHTML = "<span style='color:#888;'>Disabled</span>";
                     } else if (data.remote_connected) {
                         const macInfo = (data.remote_paired_mac && data.remote_paired_mac !== '-') ? ` (${data.remote_paired_mac}, Ch: ${data.remote_channel || 1})` : '';
-                        document.getElementById('sys-remote-status-net-admin').innerHTML = "<span style='color:#00e676;'>Connected" + macInfo + "</span>";
+                        const btnInfo = (data.remote_last_button && data.remote_last_button !== '-' && data.remote_last_button !== 'NONE') ? ` [${data.remote_last_button_name || data.remote_last_button}]` : '';
+                        document.getElementById('sys-remote-status-net-admin').innerHTML = "<span style='color:#00e676;'>Connected" + macInfo + btnInfo + "</span>";
                     } else {
                         const lastSec = (data.remote_last_seen_sec !== undefined && data.remote_last_seen_sec >= 0) ? ` (${data.remote_last_seen_sec}s ago)` : "";
                         const macInfo = (data.remote_paired_mac && data.remote_paired_mac !== '-') ? ` [${data.remote_paired_mac}]` : '';
@@ -1966,147 +2131,6 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 inp.value = cur + 1;
                 if (document.getElementById('plt-name')) document.getElementById('plt-name').value = "";
                 savePilot();
-            }
-        }
-
-        let speechRecognizer = null;
-
-        function startVoiceInput() {
-            const statusBox = document.getElementById('voice-status');
-            const btn = document.getElementById('voice-btn');
-            const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-            if (!SpeechRec) {
-                alert("A böngésződ nem támogatja a közvetlen hangfelismerést. Nyisd meg az oldalt Chrome vagy Safari böngészőben!");
-                return;
-            }
-
-            try {
-                if (speechRecognizer) speechRecognizer.abort();
-                speechRecognizer = new SpeechRec();
-                speechRecognizer.continuous = false;
-                speechRecognizer.interimResults = false;
-                speechRecognizer.lang = 'hu-HU';
-
-                if (statusBox) {
-                    statusBox.innerHTML = "🔴 <b>Hallgatom...</b> Mondd be: <i>pl. 'Hármas pilóta Kovács János Ismert 1'</i>";
-                    statusBox.style.display = "block";
-                }
-                if (btn) btn.style.background = "#880e4f";
-
-                speechRecognizer.onresult = (event) => {
-                    const transcript = event.results[0][0].transcript.trim();
-                    parseVoiceInput(transcript);
-                };
-
-                speechRecognizer.onerror = (event) => {
-                    console.error("Speech error:", event.error);
-                    if (statusBox) {
-                        statusBox.innerHTML = `<span style='color:#f44336;'>Nem sikerült a felismerés (${event.error}). Próbáld újra!</span>`;
-                        setTimeout(() => { statusBox.style.display = "none"; }, 3000);
-                    }
-                    if (btn) btn.style.background = "#e91e63";
-                };
-
-                speechRecognizer.onend = () => {
-                    if (btn) btn.style.background = "#e91e63";
-                };
-
-                speechRecognizer.start();
-            } catch (e) {
-                console.error(e);
-                if (btn) btn.style.background = "#e91e63";
-            }
-        }
-
-        function startVoiceField(field) {
-            const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-            if (!SpeechRec) { alert("A böngésződ nem támogatja a hangfelismerést."); return; }
-            const rec = new SpeechRec();
-            rec.lang = 'hu-HU';
-            rec.onresult = (e) => {
-                const txt = e.results[0][0].transcript.trim();
-                if (field === 'name') {
-                    const inp = document.getElementById('plt-name');
-                    if (inp) { inp.value = txt.charAt(0).toUpperCase() + txt.slice(1); savePilot(); }
-                }
-            };
-            rec.start();
-        }
-
-        function parseVoiceInput(text) {
-            const statusBox = document.getElementById('voice-status');
-            let raw = text.toLowerCase();
-            let parsedNum = null;
-            let parsedName = "";
-            let parsedRound = null;
-
-            const numWords = {
-                "egy": 1, "egyes": 1, "kettő": 2, "kettes": 2, "két": 2, "három": 3, "hármas": 3,
-                "négy": 4, "négyes": 4, "öt": 5, "ötös": 5, "hat": 6, "hatos": 6,
-                "hét": 7, "hetes": 7, "nyolc": 8, "nyolcas": 8, "kilenc": 9, "kilences": 9, "tíz": 10, "tízes": 10
-            };
-
-            if (raw.includes("freestyle") || raw.includes("szabad") || raw.includes("zenés") || raw.includes("zene")) {
-                parsedRound = "Freestyle";
-            } else if (raw.includes("ismeretlen 2") || raw.includes("unknown 2")) {
-                parsedRound = "Unknown 2";
-            } else if (raw.includes("ismeretlen 1") || raw.includes("unknown 1") || raw.includes("ismeretlen")) {
-                parsedRound = "Unknown 1";
-            } else if (raw.includes("ismert 2") || raw.includes("known 2")) {
-                parsedRound = "Known 2";
-            } else if (raw.includes("ismert 1") || raw.includes("known 1") || raw.includes("ismert")) {
-                parsedRound = "Known 1";
-            } else if (raw.includes("teszt") || raw.includes("test")) {
-                parsedRound = "Test";
-            }
-
-            const numMatch = raw.match(/\b\d+\b/);
-            if (numMatch) {
-                parsedNum = parseInt(numMatch[0]);
-            } else {
-                for (const [w, n] of Object.entries(numWords)) {
-                    if (new RegExp(`\\b${w}\\b`).test(raw)) {
-                        parsedNum = n;
-                        break;
-                    }
-                }
-            }
-
-            let nameClean = text;
-            const removePatterns = [
-                /\b(pilóta|versenyző|pilot|sorszám|szám|számú)\b/gi,
-                /\b(ismert 1|ismert 2|ismeretlen 1|ismeretlen 2|freestyle|teszt|known 1|known 2|unknown 1|unknown 2|test)\b/gi,
-                /\b(egy|egyes|kettő|kettes|két|három|hármas|négy|négyes|öt|ötös|hat|hatos|hét|hetes|nyolc|nyolcas|kilenc|kilences|tíz|tízes)\b/gi,
-                /\b\d+\b/g
-            ];
-
-            removePatterns.forEach(p => {
-                nameClean = nameClean.replace(p, "");
-            });
-            nameClean = nameClean.replace(/[,.-]/g, " ").replace(/\s+/g, " ").trim();
-
-            if (nameClean.length > 0) {
-                parsedName = nameClean.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
-            }
-
-            if (parsedNum !== null) {
-                const inpNum = document.getElementById('plt-num');
-                if (inpNum) inpNum.value = parsedNum;
-            }
-            if (parsedName.length > 0) {
-                const inpName = document.getElementById('plt-name');
-                if (inpName) inpName.value = parsedName;
-            }
-            if (parsedRound !== null) {
-                const selRnd = document.getElementById('plt-round');
-                if (selRnd) selRnd.value = parsedRound;
-            }
-
-            savePilot();
-
-            if (statusBox) {
-                statusBox.innerHTML = `✅ <b>Felismerve:</b> "${text}"<br><span style='color:#00e676;'>Beállítva: #${parsedNum || 1} ${parsedName || ""} (${parsedRound || "Known 1"})</span>`;
-                setTimeout(() => { statusBox.style.display = "none"; }, 4000);
             }
         }
 
@@ -2613,10 +2637,83 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             if (btn) { btn.disabled = false; btn.innerText = "Test Cloud Connection"; }
         }
 
+        function updateRemoteDiagnostic(rem) {
+            if (!rem) return;
+            const diagBox = document.getElementById('remote-diag-info');
+            const bStart = document.getElementById('rc-btn-start');
+            const bPause = document.getElementById('rc-btn-pause');
+            const bStop = document.getElementById('rc-btn-stop');
+            
+            if (diagBox) {
+                let statusHtml = "";
+                if (!rem.enabled) {
+                    statusHtml = `<b>Állapot:</b> <span style="color:#888; font-weight:bold;">❌ Letiltva (Disabled)</span><br>`;
+                } else if (rem.connected) {
+                    const lastSeen = (rem.last_seen_sec !== undefined && rem.last_seen_sec >= 0) ? `${rem.last_seen_sec} mp-e` : 'most';
+                    const macInfo = (rem.paired_mac && rem.paired_mac !== '-') ? rem.paired_mac : 'Nem ismert';
+                    statusHtml = `<b>Állapot:</b> <span style="color:#00e676; font-weight:bold;">🟢 Működik / Csatlakozva (Online)</span><br>`;
+                    statusHtml += `<b>Utolsó életjel:</b> <span style="color:#eee;">${lastSeen}</span> (Csatorna: Ch ${rem.channel || 1})<br>`;
+                    if (macInfo !== '-') {
+                        statusHtml += `<b>Távirányító MAC:</b> <span style="color:#80d8ff; font-family:monospace; font-size:0.9em;">${macInfo}</span><br>`;
+                    }
+                } else {
+                    const lastSeen = (rem.last_seen_sec !== undefined && rem.last_seen_sec >= 0) ? `${rem.last_seen_sec} mp-e` : 'soha';
+                    const macInfo = (rem.paired_mac && rem.paired_mac !== '-') ? rem.paired_mac : '-';
+                    statusHtml = `<b>Állapot:</b> <span style="color:#ff9800; font-weight:bold;">🟠 Készenlét / Nincs kapcsolat (Offline)</span><br>`;
+                    statusHtml += `<b>Utoljára látva:</b> <span style="color:#aaa;">${lastSeen}</span><br>`;
+                    if (macInfo !== '-') {
+                        statusHtml += `<b>Utolsó MAC:</b> <span style="color:#aaa; font-family:monospace; font-size:0.9em;">${macInfo}</span><br>`;
+                    }
+                }
+                
+                let btnText = "<span style='color:#777;'>Nincs gombnyomás</span>";
+                if (rem.last_button && rem.last_button !== '-' && rem.last_button !== 'NONE') {
+                    const ago = (rem.last_button_ago_sec !== undefined && rem.last_button_ago_sec >= 0) ? ` (${rem.last_button_ago_sec} mp-e)` : '';
+                    const btnName = rem.last_button_name || rem.last_button;
+                    let btnColor = "#00e676";
+                    if (rem.last_button === 'P') btnColor = "#ff9800";
+                    if (rem.last_button === 'E') btnColor = "#f44336";
+                    if (rem.last_button === 'O') btnColor = "#ab47bc";
+                    btnText = `<span style="color:${btnColor}; font-weight:bold;">${btnName}</span>${ago}`;
+                }
+                statusHtml += `<b>Utoljára nyomott gomb:</b> ${btnText}`;
+                diagBox.innerHTML = statusHtml;
+            }
+            
+            const defaultStyle = "flex:1; text-align:center; padding:8px 4px; border-radius:6px; background:#222; border:1px solid #444; color:#666; font-weight:bold; font-size:0.85em; transition:all 0.2s ease;";
+            if (bStart) bStart.style.cssText = defaultStyle;
+            if (bPause) bPause.style.cssText = defaultStyle;
+            if (bStop) bStop.style.cssText = defaultStyle;
+            
+            const lastBtn = rem.last_button;
+            const isRecent = (rem.last_button_ago_sec !== undefined && rem.last_button_ago_sec >= 0 && rem.last_button_ago_sec <= 3);
+            
+            if (lastBtn === 'S' && bStart) {
+                if (isRecent) {
+                    bStart.style.cssText = defaultStyle + "background:#00e676; border:1px solid #00e676; color:#000; box-shadow:0 0 12px #00e676; transform:scale(1.03);";
+                } else {
+                    bStart.style.cssText = defaultStyle + "background:#1b5e20; border:1px solid #00e676; color:#00e676;";
+                }
+            } else if (lastBtn === 'P' && bPause) {
+                if (isRecent) {
+                    bPause.style.cssText = defaultStyle + "background:#ff9800; border:1px solid #ff9800; color:#000; box-shadow:0 0 12px #ff9800; transform:scale(1.03);";
+                } else {
+                    bPause.style.cssText = defaultStyle + "background:#e65100; border:1px solid #ff9800; color:#ff9800;";
+                }
+            } else if (lastBtn === 'E' && bStop) {
+                if (isRecent) {
+                    bStop.style.cssText = defaultStyle + "background:#f44336; border:1px solid #f44336; color:#fff; box-shadow:0 0 12px #f44336; transform:scale(1.03);";
+                } else {
+                    bStop.style.cssText = defaultStyle + "background:#b71c1c; border:1px solid #f44336; color:#f44336;";
+                }
+            }
+        }
+
         async function fetchStats() {
             try {
                 const response = await fetch('/api/stats');
                 const data = await response.json();
+                if (data.remote) updateRemoteDiagnostic(data.remote);
                 if(document.getElementById('sta-info')) {
                     const sta = data.sta;
                     let staText = "";
@@ -2693,6 +2790,22 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 }
             } catch (e) { console.error(e); }
         }
+        function toggleKiosk() {
+            if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+                if (document.documentElement.requestFullscreen) {
+                    document.documentElement.requestFullscreen().catch(() => {});
+                } else if (document.documentElement.webkitRequestFullscreen) {
+                    document.documentElement.webkitRequestFullscreen();
+                }
+            } else {
+                if (document.exitFullscreen) {
+                    document.exitFullscreen().catch(() => {});
+                } else if (document.webkitExitFullscreen) {
+                    document.webkitExitFullscreen();
+                }
+            }
+        }
+        window.addEventListener('resize', () => { if (typeof redrawCharts === 'function') redrawCharts(); });
         window.onload = () => { fetchConfig(); fetchPilot(); fetchDataLoop(); fetchStats(); setInterval(fetchStats, 5000); };
     </script>
     <div id="debug-log-bar" style="position:fixed; bottom:0; left:0; right:0; background:rgba(0,0,0,0.92); border-top:1px solid #444; color:#00e676; font-family:monospace; font-size:9px; padding:1px 6px; z-index:99999; max-height:28px; overflow-y:auto; box-sizing:border-box;">
@@ -2714,45 +2827,117 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>IMACnoise - Measurement Panel</title>
     <style>
-        body { font-family: sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 4px 6px 20px 6px; }
-        .container { max-width: 500px; margin: auto; }
-        h1 { color: #00e676; text-align: center; font-size: 1.0em; margin: 1px 0 3px 0; letter-spacing: 0.5px; }
-        .card { background: #1e1e1e; padding: 6px 8px; border-radius: 8px; margin-bottom: 5px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 4px 6px 20px 6px; box-sizing: border-box; }
+        .container { max-width: 520px; margin: auto; transition: max-width 0.2s ease; }
+        .header-bar { display: flex; justify-content: space-between; align-items: center; margin: 2px 0 6px 0; }
+        h1 { color: #00e676; text-align: center; font-size: 1.1em; margin: 0; letter-spacing: 0.5px; }
+        .kiosk-btn { background: #222; border: 1px solid #444; color: #aaa; padding: 4px 8px; border-radius: 6px; font-size: 0.8em; cursor: pointer; display: flex; align-items: center; gap: 4px; }
+        .kiosk-btn:hover { color: #00e676; border-color: #00e676; }
+        .card { background: #1e1e1e; padding: 8px 10px; border-radius: 8px; margin-bottom: 6px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+        .stat-item { background: #2c2c2c; padding: 6px; border-radius: 5px; text-align: center; font-size: 0.85em; }
+        .stat-value { font-size: 1.05em; font-weight: bold; color: #00e676; display: block; }
         .score-display { text-align: center; margin: 2px 0 4px 0; }
         .score-label { font-size: 0.65em; color: #888; margin-bottom: 0; letter-spacing: 1px; font-weight: bold; line-height: 1; }
-        .score-big { font-size: 3.4em; font-weight: bold; color: #ff9800; line-height: 0.92; transition: all 0.3s ease; margin: 0; }
+        .score-big { font-size: 3.4em; font-weight: bold; color: #ff9800; line-height: 0.92; transition: all 0.3s ease; margin: 0; font-variant-numeric: tabular-nums; }
         .blink { animation: blink 1s infinite; }
         @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0% } 100% { opacity: 1; } }
-        .tabs { display: flex; margin-bottom: 4px; border-bottom: 1px solid #333; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; white-space: nowrap; }
+        .tabs { display: flex; margin-bottom: 6px; border-bottom: 1px solid #333; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; white-space: nowrap; gap: 2px; }
         .tabs::-webkit-scrollbar { display: none; }
-        .tab { flex: 0 0 auto; padding: 3px 7px; text-align: center; cursor: pointer; color: #888; border-bottom: 2px solid transparent; -webkit-tap-highlight-color: transparent; user-select: none; font-size: 0.8em; }
-        .tab.active { color: #00e676; border-bottom-color: #00e676; font-weight: bold; }
+        .tab { flex: 0 0 auto; padding: 5px 9px; text-align: center; cursor: pointer; color: #888; border-bottom: 2px solid transparent; -webkit-tap-highlight-color: transparent; user-select: none; font-size: 0.82em; font-weight: 500; border-radius: 4px 4px 0 0; }
+        .tab.active { color: #00e676; border-bottom-color: #00e676; font-weight: bold; background: rgba(0, 230, 118, 0.08); }
         .content { display: none; }
         .content.active { display: block; }
         canvas { width: 100%; height: 280px; background: #1a1a1a; border-radius: 5px; margin-top: 3px; }
-        .chart-container { display: flex; gap: 6px; align-items: stretch; margin-top: 2px; height: 280px; width: 100%; box-sizing: border-box; }
-        .chart-box { flex: 1; min-width: 0; height: 280px; position: relative; }
-        .chart-box canvas { width: 100% !important; height: 280px !important; min-height: 280px; display: block; margin-top: 0; }
-        .meter-box { width: 28px; height: 280px; background: #151515; border-radius: 5px; border: 1px solid #333; display: flex; flex-direction: column; align-items: center; padding: 4px 2px; position: relative; box-sizing: border-box; }
-        .meter-track { width: 12px; flex: 1; background: #222; border-radius: 4px; position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+        .live-top-panel { background: #1e1e1e; padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; border: 1px solid #333; }
+        .live-top-grid { display: grid; grid-template-columns: 1fr; gap: 8px; }
+        .live-pilot-box { background: #161616; padding: 8px 10px; border-radius: 6px; border: 1px solid #282828; display: flex; flex-direction: column; justify-content: center; }
+        .live-status-box { background: #161616; padding: 8px 10px; border-radius: 6px; border: 1px solid #282828; display: flex; flex-direction: column; justify-content: center; gap: 4px; }
+        .live-score-box { background: #161616; padding: 6px 10px; border-radius: 6px; border: 1px solid #282828; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; }
+        .live-ctrl-box { display: flex; flex-direction: column; justify-content: center; }
+        .live-chart-card { background: #1a1a1a; padding: 10px 12px; border-radius: 8px; border: 1px solid #2a2a2a; display: flex; flex-direction: column; margin-bottom: 0; }
+        
+        .chart-container { display: flex; gap: 8px; align-items: stretch; margin-top: 2px; height: 320px; width: 100%; box-sizing: border-box; }
+        .chart-box { flex: 1; min-width: 0; height: 100%; position: relative; }
+        .chart-box canvas { width: 100% !important; height: 100% !important; min-height: 320px; display: block; margin-top: 0; }
+        .meter-box { width: 34px; height: 100%; background: #151515; border-radius: 5px; border: 1px solid #333; display: flex; flex-direction: column; align-items: center; padding: 4px 2px; position: relative; box-sizing: border-box; }
+        .meter-track { width: 14px; flex: 1; background: #222; border-radius: 4px; position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
         .meter-fill { width: 100%; height: 0%; background: #00e676; border-radius: 4px; transition: height 0.15s ease, background 0.15s ease; }
         .meter-ref-line { position: absolute; left: 0; right: 0; height: 2px; background: #f44336; z-index: 2; box-shadow: 0 0 3px #f44336; }
-        .meter-label { font-size: 7px; color: #888; text-align: center; margin-top: 2px; writing-mode: vertical-rl; transform: rotate(180deg); letter-spacing: 1px; }
-        .meter-val { font-size: 7px; color: #fff; font-weight: bold; margin-bottom: 1px; text-align: center; }
-        .btn { background: #00e676; color: black; border: none; padding: 8px 12px; border-radius: 6px; cursor: pointer; width: 100%; font-size: 0.9em; font-weight: bold; margin-top: 4px; -webkit-user-select: none; -webkit-touch-callout: none; user-select: none; }
+        .meter-label { font-size: 8px; color: #888; text-align: center; margin-top: 3px; writing-mode: vertical-rl; transform: rotate(180deg); letter-spacing: 1px; font-weight: bold; }
+        .meter-val { font-size: 8px; color: #fff; font-weight: bold; margin-bottom: 2px; text-align: center; }
+        .btn { background: #00e676; color: black; border: none; padding: 9px 12px; border-radius: 6px; cursor: pointer; width: 100%; font-size: 0.9em; font-weight: bold; margin-top: 4px; -webkit-user-select: none; -webkit-touch-callout: none; user-select: none; touch-action: manipulation; }
+        .btn:active { transform: scale(0.98); }
         .btn-stop { background: #f44336; color: #fff; }
         .btn-pause { background: #ff9800; color: #fff; }
         .btn-group { display: flex; gap: 8px; margin-top: 4px; }
         .btn-group .btn { margin-top: 0; }
+        .form-group { margin-bottom: 10px; }
+        label { display: block; margin-bottom: 3px; font-size: 0.85em; color: #aaa; }
+        input, select { width: 100%; padding: 8px; background: #2c2c2c; border: 1px solid #444; border-radius: 5px; color: white; box-sizing: border-box; font-size: 14px; }
+        .info { font-size: 0.75em; color: #888; margin-top: 3px; }
+        
+        .tablet-grid-2 { display: block; }
+        .tablet-grid-3 { display: block; }
+
+        /* ====== IPAD & TABLET RESPONSIVE STYLES (>= 768px) ====== */
+        @media (min-width: 768px) {
+            body { padding: 10px 16px 20px 16px; }
+            .container { max-width: 1240px; }
+            .header-bar { margin: 2px 0 8px 0; }
+            h1 { font-size: 1.4em; letter-spacing: 1px; text-align: left; }
+            .tabs { gap: 6px; margin-bottom: 10px; border-bottom: 2px solid #2a2a2a; }
+            .tab { font-size: 0.95em; padding: 7px 15px; border-radius: 6px 6px 0 0; }
+            .card { padding: 10px 12px; border-radius: 8px; margin-bottom: 8px; }
+            
+            /* Live Screen: Top 1/4 info strip + Bottom 3/4 Chart */
+            #live { display: flex; flex-direction: column; min-height: calc(100vh - 120px); }
+            .live-top-panel { padding: 10px 12px; margin-bottom: 8px; }
+            .live-top-grid { display: grid; grid-template-columns: 1.45fr 1.05fr 0.8fr 1.15fr; gap: 10px; align-items: stretch; }
+            .score-big { font-size: 3.8em; }
+            #active-pilot-badge { font-size: 1.05em !important; }
+            #status-val-small { font-size: 0.95em !important; }
+            #rpm-val-display { font-size: 0.9em !important; }
+            .live-ctrl-box .btn { padding: 12px 14px; font-size: 1.05em; height: 100%; min-height: 52px; border-radius: 6px; }
+
+            .live-chart-card { flex: 1; padding: 10px 12px; }
+            .chart-container { height: calc(100vh - 280px); min-height: 480px; max-height: 750px; flex: 1; }
+            .chart-box canvas { min-height: 480px; }
+            .meter-box { width: 44px; padding: 6px 3px; }
+            .meter-track { width: 16px; }
+            .meter-val { font-size: 10px; margin-bottom: 3px; }
+            .meter-label { font-size: 9px; margin-top: 4px; }
+            
+            /* Multi-column grids for other tabs */
+            .tablet-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+            .tablet-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
+            
+            /* History & Spectrum & Doppler */
+            #spectrum canvas, #doppler canvas, #histChart { height: 420px !important; }
+            .history-split { display: grid; grid-template-columns: 1fr 1.2fr; gap: 14px; }
+            input, select { padding: 10px 12px; font-size: 15px; }
+        }
+
+        /* Large Tablets / iPad Pro / Desktop (>= 1024px) */
+        @media (min-width: 1024px) {
+            .container { max-width: 1400px; }
+            .live-top-grid { grid-template-columns: 1.5fr 1.1fr 0.85fr 1.2fr; gap: 12px; }
+            .score-big { font-size: 4.4em; }
+            .chart-container { height: calc(100vh - 290px); min-height: 540px; max-height: 850px; }
+            .chart-box canvas { min-height: 540px; }
+            #spectrum canvas, #doppler canvas, #histChart { height: 480px !important; }
+        }
     </style>
 </head>
 <body>
     <div class="container">
-        <h1>IMACnoise S3</h1>
+        <div class="header-bar">
+            <h1>IMACnoise S3</h1>
+            <button class="kiosk-btn" onclick="toggleKiosk()" title="Teljes képernyős nézet (Kiosk)">⛶ <span style="font-size:0.85em;">Kiosk</span></button>
+        </div>
         
         <div class="tabs">
             <div class="tab active" onclick="showTab('live')">Measurement</div>
-            <div class="tab" onclick="showTab('pilots')">Pilots</div>
             <div class="tab" onclick="showTab('history')">History</div>
             <div class="tab" onclick="showTab('spectrum')">Spectrum</div>
             <div class="tab" onclick="showTab('doppler')">Speed</div>
@@ -2760,35 +2945,89 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         </div>
         
         <div id="live" class="content active">
-            <div class="score-display" style="display:flex; justify-content:space-between; align-items:center; background:#1e1e1e; padding:6px 10px; border-radius:8px; margin-bottom:5px; border:1px solid #333; text-align:left;">
-                <div style="flex:1; min-width:0; display:flex; flex-direction:column; justify-content:center; gap:3px;">
-                    <div style="display:flex; align-items:center; gap:6px; overflow:hidden;">
-                        <span id="active-pilot-badge" style="color:#00e676; font-weight:bold; font-size:0.92em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">#1 Pilot (K1)</span>
-                        <a href="javascript:void(0)" onclick="showTab('pilots')" style="color:#2196F3; text-decoration:none; font-size:0.75em; font-weight:bold; flex-shrink:0; background:rgba(33,150,243,0.15); padding:1px 5px; border-radius:4px;">[Vált]</a>
+            <!-- Felső 1/4: Teljes szélességű mérési paraméterek és információs sáv -->
+            <div class="live-top-panel">
+                <div class="live-top-grid">
+                    <!-- 1. Pilóta adatok és sorszám -->
+                    <div class="live-pilot-box">
+                        <div style="font-size:0.8em; font-weight:bold; color:#00e676; margin-bottom:4px; display:flex; align-items:center; gap:4px;">🧑‍✈️ PILÓTA & MÉRÉS</div>
+                        <div style="display:flex; gap:6px; align-items:center; margin-bottom:4px;">
+                            <div style="display:flex; gap:2px; align-items:center;">
+                                <button type="button" class="btn" style="width:28px; height:28px; padding:0; margin:0; background:#333; color:#fff; font-size:1.0em;" onclick="stepPilotNum(-1)">-1</button>
+                                <input type="number" id="plt-num" min="1" max="999" value="1" style="width:48px; height:28px; padding:2px; margin:0; text-align:center; font-size:1.05em; font-weight:bold; background:#2c2c2c; border:1px solid #444; border-radius:4px; color:#fff;" onchange="savePilot()">
+                                <button type="button" class="btn" style="width:28px; height:28px; padding:0; margin:0; background:#333; color:#fff; font-size:1.0em;" onclick="stepPilotNum(1)">+1</button>
+                            </div>
+                            <label style="display:flex; align-items:center; gap:3px; cursor:pointer; font-size:0.75em; color:#bbb; margin:0; user-select:none;" title="Minden mérés indításakor automatikusan 1-gyel nő a sorszám">
+                                <input type="checkbox" id="plt-auto-inc" style="width:auto; margin:0;" onchange="savePilot()">
+                                <span>Auto +1</span>
+                            </label>
+                        </div>
+                        <div style="display:grid; grid-template-columns: 1fr 1fr; gap:4px;">
+                            <input type="text" id="plt-name" placeholder="Pilóta neve (pl. Kovács János)" style="padding:4px 6px; font-size:0.82em; height:28px;" onchange="savePilot()">
+                            <select id="plt-round" style="padding:2px 6px; font-size:0.82em; height:28px;" onchange="savePilot()">
+                                <option value="Known 1">Ismert 1 (K1)</option>
+                                <option value="Known 2">Ismert 2 (K2)</option>
+                                <option value="Unknown 1">Ismeretlen 1 (U1)</option>
+                                <option value="Unknown 2">Ismeretlen 2 (U2)</option>
+                                <option value="Freestyle">Freestyle (Free)</option>
+                                <option value="Test">Teszt repülés</option>
+                            </select>
+                        </div>
+                        <div id="pilot-save-msg" style="display:none; font-size:0.72em; text-align:center; margin-top:2px; color:#00e676;"></div>
                     </div>
-                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:nowrap; overflow:hidden;">
-                        <span id="status-val-small" style="font-size:0.8em; color:#00e676; font-weight:bold; letter-spacing:0.3px; white-space:nowrap;">READY</span>
-                        <span id="rpm-val-display" style="font-size:0.8em; color:#2196F3; font-weight:bold; display:none; background:rgba(33, 150, 243, 0.15); border-radius:4px; padding:1px 5px; white-space:nowrap;">0 RPM</span>
-                        <span id="remote-status-badge" style="display:none; font-size:0.7em; padding:1px 4px; border-radius:6px; background:#333; color:#888; white-space:nowrap;">🎮 Nincs</span>
+
+                    <!-- 2. Státusz & Diagnosztika -->
+                    <div class="live-status-box">
+                        <div style="display:flex; align-items:center; justify-content:space-between; gap:4px; overflow:hidden;">
+                            <span id="active-pilot-badge" style="color:#00e676; font-weight:bold; font-size:0.95em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">#1 Pilot (K1)</span>
+                            <span id="rpm-val-display" style="font-size:0.8em; color:#2196F3; font-weight:bold; display:none; background:rgba(33, 150, 243, 0.15); border-radius:4px; padding:1px 5px; white-space:nowrap;">0 RPM</span>
+                        </div>
+                        <div style="display:flex; align-items:center; gap:6px;">
+                            <span id="status-val-small" style="font-size:0.85em; color:#00e676; font-weight:bold; letter-spacing:0.4px; white-space:nowrap;">READY</span>
+                            <span id="remote-status-badge" style="display:none; font-size:0.7em; padding:1px 4px; border-radius:4px; background:#333; color:#888; white-space:nowrap;">🎮 Nincs</span>
+                        </div>
+                        <div id="model-diag-badge" style="display:flex; gap:4px; flex-wrap:wrap; font-size:0.72em;">
+                            <span id="badge-confidence" style="background:#1b5e20; color:#00e676; padding:1px 5px; border-radius:4px; font-weight:bold;">🎯 Conf: 100%</span>
+                            <span id="badge-bpf" style="background:#1565c0; color:#90caf9; padding:1px 5px; border-radius:4px;">⚡ BPF: 0 Hz</span>
+                            <span id="badge-foreign" style="display:none; background:#222; color:#888; padding:2px 6px; border-radius:6px;">✈️ Tiszta</span>
+                        </div>
+                    </div>
+
+                    <!-- 3. Hatalmas Pontszám (SCORE) -->
+                    <div class="live-score-box">
+                        <div class="score-label" style="font-size:0.65em; color:#888; font-weight:bold; letter-spacing:1px; line-height:1;">SCORE</div>
+                        <div id="rem-val-big" class="score-big">-</div>
+                    </div>
+
+                    <!-- 4. Vezérlő Gombok -->
+                    <div class="live-ctrl-box">
+                        <div id="controls-idle">
+                            <button class="btn" onclick="startMeasurement()" style="padding:10px 14px; font-size:1.0em; height:100%; min-height:48px;">START MEASUREMENT</button>
+                        </div>
+                        <div id="controls-running" style="display:none;">
+                            <div class="btn-group" style="margin-top:0;">
+                                <button id="pause-btn" class="btn btn-pause" onclick="pauseMeasurement()" style="padding:10px 8px; font-size:0.95em; min-height:48px;">PAUSE</button>
+                                <button id="stop-btn" class="btn btn-stop" onclick="stopMeasurement()" style="padding:10px 8px; font-size:0.95em; min-height:48px;">STOP</button>
+                            </div>
+                        </div>
+                        <div id="controls-finished" style="display:none;">
+                            <button class="btn" onclick="ackMeasurement()" style="background:#2196F3; padding:10px 14px; font-size:1.0em; min-height:48px;">BACK / NEW MEASUREMENT</button>
+                        </div>
                     </div>
                 </div>
-                <div style="text-align:right; margin-left:10px; flex-shrink:0; display:flex; flex-direction:column; align-items:flex-end; justify-content:center;">
-                    <div class="score-label">SCORE</div>
-                    <div id="rem-val-big" class="score-big">-</div>
-                </div>
+                <div id="cloud-status-msg" style="text-align:center; margin-top:3px; font-weight:bold; font-size:0.75em; display:none;"></div>
             </div>
-            <div id="model-diag-badge" style="display:flex; justify-content:center; gap:5px; flex-wrap:wrap; margin-bottom:4px; font-size:0.72em;">
-                <span id="badge-confidence" style="background:#1b5e20; color:#00e676; padding:2px 6px; border-radius:6px; font-weight:bold;">🎯 Conf: 100%</span>
-                <span id="badge-bpf" style="background:#1565c0; color:#90caf9; padding:2px 6px; border-radius:6px;">⚡ BPF: 0 Hz</span>
-                <span id="badge-foreign" style="display:none; background:#222; color:#888; padding:2px 6px; border-radius:6px;">✈️ Tiszta</span>
-            </div>
-            <div id="cloud-status-msg" style="text-align:center; margin-bottom:4px; font-weight:bold; font-size:0.75em; display:none;"></div>
-            <div class="card" style="padding: 6px 8px; background: #1a1a1a; margin-bottom: 6px;">
+
+            <!-- Alsó 3/4: Nagy Felbontású Diagram és Kivezérlésjelző -->
+            <div class="card live-chart-card">
                 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                    <span style="font-size:0.8em; color:#aaa; font-weight:bold;" id="chart-scale-label">NOISE CURVE (RMS)</span>
+                    <div style="display:flex; align-items:center; gap:8px;">
+                        <span style="font-size:0.85em; color:#00e676; font-weight:bold;" id="chart-scale-label">SOUND PRESSURE (dB SPL)</span>
+                        <span id="meter-val-badge" style="font-size:0.78em; color:#fff; background:#2a2a2a; padding:1px 6px; border-radius:4px; font-weight:bold; border:1px solid #444;">-- dB</span>
+                    </div>
                     <div style="display:flex; gap:4px;">
-                        <button id="btn-scale-rms" onclick="setChartMode('rms')" style="background:#2196F3; color:white; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">RMS</button>
-                        <button id="btn-scale-db" onclick="setChartMode('db')" style="background:#333; color:#aaa; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">dB SPL</button>
+                        <button id="btn-scale-db" onclick="setChartMode('db')" style="background:#2196F3; color:white; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">dB SPL</button>
+                        <button id="btn-scale-rms" onclick="setChartMode('rms')" style="background:#333; color:#aaa; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">RMS</button>
                     </div>
                 </div>
                 <div class="chart-container">
@@ -2801,82 +3040,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                             <div id="meter-ref-line" class="meter-ref-line" style="bottom: 75%;" title="Reference Level"></div>
                             <div id="meter-fill" class="meter-fill"></div>
                         </div>
-                        <div class="meter-label" id="meter-unit-label">LEVEL</div>
+                        <div class="meter-label" id="meter-unit-label">dB SPL</div>
                     </div>
-                </div>
-            </div>
-
-            <div id="controls-idle">
-                <button class="btn" onclick="startMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">START MEASUREMENT</button>
-            </div>
-            <div id="controls-running" style="display:none;">
-                <div class="btn-group">
-                    <button id="pause-btn" class="btn btn-pause" onclick="pauseMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">PAUSE</button>
-                    <button id="stop-btn" class="btn btn-stop" onclick="stopMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">STOP</button>
-                </div>
-            </div>
-            <div id="controls-finished" style="display:none;">
-                <button class="btn" onclick="ackMeasurement()" style="background:#2196F3; padding: 10px 14px; font-size: 1.0em;">BACK / NEW MEASUREMENT</button>
-            </div>
-        </div>
-
-        <div id="pilots" class="content">
-            <div class="card">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
-                    <div style="color: #00e676; font-weight: bold; font-size:1.1em;">🧑‍✈️ Pilot & Flight Registration</div>
-                    <button id="voice-btn" class="btn" style="width:auto; margin-top:0; padding:6px 12px; font-size:0.85em; background:#e91e63; color:#fff;" onclick="startVoiceInput()">🎙️ DIKTÁLÁS</button>
-                </div>
-                
-                <div id="voice-status" style="display:none; padding:8px 12px; background:#2a1122; border:1px solid #e91e63; border-radius:6px; margin-bottom:12px; font-size:0.85em; color:#ff80ab; text-align:center;">
-                    🔴 <b>Hallgatom...</b> Mondd be a nevet vagy számot! (pl. <i>"Hármas pilóta Kovács János Ismert 1"</i>)
-                </div>
-
-                <div class="form-group">
-                    <label>Pilot Number (Sorszám)</label>
-                    <div style="display:flex; gap:6px;">
-                        <button class="btn" style="width:50px; margin-top:0; background:#333; color:#fff;" onclick="stepPilotNum(-1)">-1</button>
-                        <input type="number" id="plt-num" min="1" max="999" value="1" style="text-align:center; font-size:1.2em; font-weight:bold;">
-                        <button class="btn" style="width:50px; margin-top:0; background:#333; color:#fff;" onclick="stepPilotNum(1)">+1</button>
-                    </div>
-                </div>
-                <div class="form-group" style="margin-top:10px;">
-                    <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:normal;">
-                        <input type="checkbox" id="plt-auto-inc" style="width:auto; margin:0;" onchange="savePilot()">
-                        <span><b>Sorszám automatikus növelése (+1 mérésenként)</b></span>
-                    </label>
-                    <div class="info" style="margin-top:2px; font-size:0.8em; color:#888;">
-                        <b>Bekapcsolva:</b> Minden mérés indításakor a sorszám automatikusan 1-gyel nő a beállított értéktől.<br>
-                        <b>Kikapcsolva:</b> Manuális üzemmód – minden méréshez külön be kell állítani a sorszámot.
-                    </div>
-                </div>
-                <div class="form-group">
-                    <label>Pilot Name (Név)</label>
-                    <div style="display:flex; gap:6px;">
-                        <input type="text" id="plt-name" placeholder="pl. Kovács János">
-                        <button class="btn" style="width:45px; margin-top:0; background:#333; color:#ff80ab; font-size:1.1em;" title="Név diktálása" onclick="startVoiceField('name')">🎙️</button>
-                    </div>
-                </div>
-                <div class="form-group">
-                    <label>Flight Round / Category (Forduló)</label>
-                    <select id="plt-round">
-                        <option value="Known 1">Known 1 (Ismert 1)</option>
-                        <option value="Known 2">Known 2 (Ismert 2)</option>
-                        <option value="Unknown 1">Unknown 1 (Ismeretlen 1)</option>
-                        <option value="Unknown 2">Unknown 2 (Ismeretlen 2)</option>
-                        <option value="Freestyle">Freestyle (Zenés kűr)</option>
-                        <option value="Test">Test Flight (Teszt)</option>
-                    </select>
-                </div>
-                <div class="btn-group" style="display:flex; gap:10px;">
-                    <button class="btn" onclick="savePilot()" style="background:#00e676; color:#000;">💾 ASSIGN TO FLIGHT</button>
-                    <button class="btn" onclick="nextPilot()" style="background:#2196F3; color:#fff;">⏩ NEXT PILOT (+1)</button>
-                </div>
-                <div id="pilot-save-msg" style="margin-top:10px; text-align:center; font-weight:bold; font-size:0.9em; display:none;"></div>
-            </div>
-            <div class="card">
-                <div style="color:#2196F3; font-weight:bold; margin-bottom:6px;">🎙️ Hangfelismerés és Diktálás Info</div>
-                <div style="font-size:0.85em; line-height:1.6; color:#bbb;">
-                    A <b>DIKTÁLÁS</b> gombbal egyszerre is bemondhatod a telefonodnak: pl. <i>„Ötös pilóta Nagy Péter Freestyle”</i>. A rendszer automatikusan kinyeri a sorszámot (5), a nevet (Nagy Péter) és a kategóriát, majd hozzárendeli a repüléshez.
                 </div>
             </div>
         </div>
@@ -2932,8 +3097,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     <span id="hist-chart-title" style="color:#00e676; font-weight:bold; font-size:0.85em;">SELECTED FLIGHT CURVE</span>
                     <button onclick="closeHistoryDetail()" style="background:#333; color:#aaa; border:none; padding:2px 8px; border-radius:4px; font-size:0.75em; cursor:pointer;">✖ Close</button>
                 </div>
-                <div class="chart-container" style="height:260px;">
-                    <div class="chart-box" style="height:260px;">
+                <div class="chart-container">
+                    <div class="chart-box">
                         <canvas id="histChart"></canvas>
                     </div>
                 </div>
@@ -2942,8 +3107,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
         <div id="spectrum" class="content">
             <div class="card" style="padding:6px 8px;">
-                <div class="chart-container" style="height:260px;">
-                    <div class="chart-box" style="height:260px;">
+                <div class="chart-container">
+                    <div class="chart-box">
                         <canvas id="spectrumChart"></canvas>
                     </div>
                 </div>
@@ -2957,56 +3122,68 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         </div>
 
         <div id="doppler" class="content">
-            <div class="card" style="padding:6px 8px;">
-                <div class="stats" style="margin-bottom:4px;">
-                    <div class="stat-item">Max Speed<br><span id="doppler-max-speed" class="stat-value">0 km/h</span></div>
-                    <div class="stat-item">Center Freq<br><span id="doppler-center-freq" class="stat-value">0 Hz</span></div>
-                </div>
-                <div class="chart-container" style="height:260px;">
-                    <div class="chart-box" style="height:260px;">
-                        <canvas id="dopplerChart"></canvas>
+            <div class="tablet-grid-2">
+                <div class="card" style="padding:6px 8px;">
+                    <div class="stats" style="margin-bottom:4px;">
+                        <div class="stat-item">Max Speed<br><span id="doppler-max-speed" class="stat-value">0 km/h</span></div>
+                        <div class="stat-item">Center Freq<br><span id="doppler-center-freq" class="stat-value">0 Hz</span></div>
+                    </div>
+                    <div class="chart-container">
+                        <div class="chart-box">
+                            <canvas id="dopplerChart"></canvas>
+                        </div>
                     </div>
                 </div>
-            </div>
-            <div class="info" style="margin-top:6px; text-align:center;">
-                Estimation of model speed based on Doppler effect.
+                <div class="card">
+                    <h3 style="margin:0 0 10px 0; color:#2196F3; font-size: 1em;">Speed Calculator</h3>
+                    <div class="info" style="margin-top:6px; line-height:1.6;">
+                        Estimation of model speed based on Doppler effect frequency shift during high-speed passes.
+                    </div>
+                </div>
             </div>
         </div>
 
         <div id="network" class="content">
-            <div class="card">
-                <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">WiFi Client (Internet)</h3>
-                <div id="sta-info" class="info" style="color:#eee; line-height:1.6;">-</div>
-                <button id="retry-wifi-btn" class="btn" onclick="retryWifi()" style="display:none; background:#2196F3; margin-top:10px;">Retry connection</button>
-            </div>
-            <div class="card">
-                <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Cloud Sync Diagnostics (Supabase)</h3>
-                <div id="cloud-diag-info" class="info" style="color:#eee; line-height:1.6; font-size:0.9em;">-</div>
-                <button id="test-cloud-btn" class="btn" onclick="testCloudConnection()" style="background:#2196F3; margin-top:10px; font-size:0.9em; padding:8px;">Test Cloud Connection</button>
-            </div>
-            <div class="card">
-                <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Access Point (Internal)</h3>
-                <div id="ap-info" class="info" style="color:#eee; line-height:1.6;">-</div>
-                <div id="ap-clients" style="margin-top:10px; font-size:0.9em; color:#aaa;"></div>
-            </div>
-            <div class="card" style="border: 1px solid #333; font-size: 0.85em;">
-                <h3 style="color: #00e676; margin-top: 0; font-size: 1.1em;">System Information</h3>
-                <div style="display: flex; flex-direction: column; gap: 5px; color: #bbb;">
-                    <div>Remote Controller: <span id="sys-remote-status-net-admin" style="color: #eee;">-</span></div>
-                    <div>Free RAM: <span id="sys-heap-net-admin" style="color: #eee;">-</span> KB</div>
-                    <div>Total PSRAM: <span id="sys-psram-total-net-admin" style="color: #eee;">-</span> KB</div>
-                    <div>Free PSRAM: <span id="sys-psram-free-net-admin" style="color: #eee;">-</span> KB</div>
-                    <div>CPU Load: <span id="sys-cpu-net-admin" style="color: #eee;">-</span> %</div>
+            <div class="tablet-grid-2">
+                <div class="card">
+                    <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">WiFi Client (Internet)</h3>
+                    <div id="sta-info" class="info" style="color:#eee; line-height:1.6;">-</div>
+                    <button id="retry-wifi-btn" class="btn" onclick="retryWifi()" style="display:none; background:#2196F3; margin-top:10px;">Retry connection</button>
+                </div>
+                <div class="card">
+                    <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Cloud Sync Diagnostics (Supabase)</h3>
+                    <div id="cloud-diag-info" class="info" style="color:#eee; line-height:1.6; font-size:0.9em;">-</div>
+                    <button id="test-cloud-btn" class="btn" onclick="testCloudConnection()" style="background:#2196F3; margin-top:10px; font-size:0.9em; padding:8px;">Test Cloud Connection</button>
+                </div>
+                <div class="card">
+                    <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Access Point (Internal)</h3>
+                    <div id="ap-info" class="info" style="color:#eee; line-height:1.6;">-</div>
+                    <div id="ap-clients" style="margin-top:10px; font-size:0.9em; color:#aaa;"></div>
+                </div>
+                <div class="card">
+                    <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">🎮 Remote Controller (ESP-NOW)</h3>
+                    <div id="remote-diag-info" class="info" style="color:#eee; line-height:1.6; font-size:0.9em;">-</div>
+                    <div id="remote-buttons-visual" style="margin-top:10px; display:flex; gap:8px;">
+                        <div id="rc-btn-start" style="flex:1; text-align:center; padding:8px 4px; border-radius:6px; background:#222; border:1px solid #444; color:#666; font-weight:bold; font-size:0.85em; transition: all 0.2s ease;">START</div>
+                        <div id="rc-btn-pause" style="flex:1; text-align:center; padding:8px 4px; border-radius:6px; background:#222; border:1px solid #444; color:#666; font-weight:bold; font-size:0.85em; transition: all 0.2s ease;">PAUSE</div>
+                        <div id="rc-btn-stop" style="flex:1; text-align:center; padding:8px 4px; border-radius:6px; background:#222; border:1px solid #444; color:#666; font-weight:bold; font-size:0.85em; transition: all 0.2s ease;">STOP</div>
+                    </div>
+                </div>
+                <div class="card" style="border: 1px solid #333; font-size: 0.85em;">
+                    <h3 style="color: #00e676; margin-top: 0; font-size: 1.1em;">System Information</h3>
+                    <div style="display: flex; flex-direction: column; gap: 5px; color: #bbb;">
+                        <div>Remote Controller: <span id="sys-remote-status-net-admin" style="color: #eee;">-</span></div>
+                        <div>Free RAM: <span id="sys-heap-net-admin" style="color: #eee;">-</span> KB</div>
+                        <div>Total PSRAM: <span id="sys-psram-total-net-admin" style="color: #eee;">-</span> KB</div>
+                        <div>Free PSRAM: <span id="sys-psram-free-net-admin" style="color: #eee;">-</span> KB</div>
+                        <div>CPU Load: <span id="sys-cpu-net-admin" style="color: #eee;">-</span> %</div>
+                    </div>
                 </div>
             </div>
-            <div class="card">
+            <div class="card" style="margin-top:10px;">
                 <h3 style="margin:0 0 10px 0; color:#00e676; font-size: 1em;">Recent Visitors</h3>
                 <div id="visitor-log" style="font-size:0.85em; color:#bbb;"></div>
             </div>
-        </div>
-
-        <div style="text-align: center; margin-top: 30px; border-top: 1px solid #333; padding-top: 10px;">
-            <a href="/admin" style="color: #444; text-decoration: none; font-size: 0.8em;">Administration Panel</a>
         </div>
     </div>
 
@@ -3046,15 +3223,15 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                         t.classList.remove('active');
                     }
                 });
+                if (id === 'live' && typeof redrawCharts === 'function') setTimeout(redrawCharts, 50);
                 if (id === 'history' && typeof fetchHistory === 'function') fetchHistory();
-                if (id === 'pilots' && typeof fetchPilot === 'function') fetchPilot();
             } catch (e) {
                 logDbg("showTab hiba: " + e, true);
             }
         }
 
         let configData = { reference_rms: 30000, background_rms: 500, min_freq: 100, max_freq: 5000 };
-        let chartMode = 'rms'; // 'rms' vagy 'db'
+        let chartMode = 'db'; // 'db' (alapértelmezett logaritmikus) vagy 'rms'
         let lastCurveData = null, lastRemData = null, lastStep = 1, lastPausedData = null, lastFreqData = null;
         let activeHistData = null, activeCompareDataA = null, activeCompareDataB = null;
 
@@ -3101,6 +3278,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             }
             if (lastCurveData) {
                 drawChart('rmsChart', lastCurveData, lastRemData, lastStep, lastPausedData, lastFreqData);
+            } else {
+                drawChart('rmsChart', [], [], 1, [], []);
             }
             if (activeHistData && activeHistData.curve) {
                 drawChart('histChart', activeHistData.curve, activeHistData.remaining_curve, activeHistData.step || 1, activeHistData.paused_curve, activeHistData.freq_curve);
@@ -3119,45 +3298,24 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             const ctx = canvas.getContext('2d');
             const dpr = window.devicePixelRatio || 1;
             const clientW = canvas.clientWidth || (canvas.parentElement ? canvas.parentElement.clientWidth : 0) || 300;
-            const clientH = canvas.clientHeight || (canvas.parentElement ? canvas.parentElement.clientHeight : 0) || 260;
-            canvas.width = clientW * dpr;
-            canvas.height = clientH * dpr;
+            const clientH = canvas.clientHeight || (canvas.parentElement ? canvas.parentElement.clientHeight : 0) || 300;
+            if (canvas.width !== Math.round(clientW * dpr) || canvas.height !== Math.round(clientH * dpr)) {
+                canvas.width = Math.round(clientW * dpr);
+                canvas.height = Math.round(clientH * dpr);
+            }
+            ctx.save();
             ctx.scale(dpr, dpr);
             ctx.clearRect(0, 0, clientW, clientH);
-            const padding = { top: 20, right: 10, bottom: 30, left: 45 };
+            
+            const padding = { top: 20, right: 15, bottom: 28, left: 45 };
             const graphWidth = clientW - padding.left - padding.right;
             const graphHeight = clientH - padding.top - padding.bottom;
-            if (graphWidth <= 0 || graphHeight <= 0) return;
-            if (!data || data.length === 0) return;
-
-            const stepX = (data.length > 1) ? (graphWidth / (data.length - 1)) : graphWidth;
-            const getX = (i) => padding.left + (data.length > 1 ? i * stepX : graphWidth / 2);
-
-            // Szünetek kirajzolása a háttérre
-            if (pausedData && pausedData.length > 0) {
-                ctx.fillStyle = 'rgba(200, 200, 200, 0.2)';
-                let inPause = false;
-                let startX = 0;
-                for (let i = 0; i < pausedData.length; i++) {
-                    if (pausedData[i] && !inPause) {
-                        inPause = true;
-                        startX = getX(i);
-                    } else if (!pausedData[i] && inPause) {
-                        inPause = false;
-                        let endX = getX(i);
-                        ctx.fillRect(startX, padding.top, endX - startX, graphHeight);
-                        ctx.strokeStyle = 'rgba(150, 150, 150, 0.5)';
-                        ctx.setLineDash([2, 2]);
-                        ctx.beginPath(); ctx.moveTo(startX, padding.top); ctx.lineTo(startX, padding.top + graphHeight); ctx.stroke();
-                        ctx.beginPath(); ctx.moveTo(endX, padding.top); ctx.lineTo(endX, padding.top + graphHeight); ctx.stroke();
-                        ctx.setLineDash([]);
-                    }
-                }
-                if (inPause) {
-                    let endX = getX(pausedData.length - 1);
-                    ctx.fillRect(startX, padding.top, endX - startX, graphHeight);
-                }
+            if (graphWidth <= 0 || graphHeight <= 0) {
+                ctx.restore();
+                return;
             }
+
+            const isDataEmpty = (!data || data.length === 0);
 
             // --- dB SPL NÉZET ---
             if (chartMode === 'db') {
@@ -3165,39 +3323,74 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 const maxDb = 120;
                 const getYDb = (db) => padding.top + graphHeight - ((db - minDb) * (graphHeight / (maxDb - minDb)));
 
-                ctx.strokeStyle = '#333'; ctx.lineWidth = 1; ctx.beginPath();
-                ctx.moveTo(padding.left, padding.top); ctx.lineTo(padding.left, padding.top + graphHeight);
-                ctx.lineTo(padding.left + graphWidth, padding.top + graphHeight); ctx.stroke();
-                ctx.fillStyle = '#888'; ctx.font = '10px sans-serif'; ctx.textAlign = 'right';
-                [120, 100, 80, 60, 40].forEach(d => {
+                // Rács és skála
+                ctx.strokeStyle = '#282828'; ctx.lineWidth = 1;
+                [40, 60, 80, 100, 120].forEach(d => {
                     const y = getYDb(d);
-                    ctx.fillText(d + 'dB', padding.left - 4, y + 4);
-                    ctx.strokeStyle = '#222'; ctx.beginPath(); ctx.moveTo(padding.left, y); ctx.lineTo(padding.left + graphWidth, y); ctx.stroke();
+                    ctx.fillStyle = '#888'; ctx.font = '11px sans-serif'; ctx.textAlign = 'right';
+                    ctx.fillText(d + 'dB', padding.left - 5, y + 4);
+                    ctx.beginPath(); ctx.moveTo(padding.left, y); ctx.lineTo(padding.left + graphWidth, y); ctx.stroke();
                 });
-                ctx.textAlign = 'center';
-                const totalSec = (data.length * 100 * (step || 1)) / 1000; 
-                ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
+
+                ctx.strokeStyle = '#444'; ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.moveTo(padding.left, padding.top); ctx.lineTo(padding.left, padding.top + graphHeight);
+                ctx.lineTo(padding.left + graphWidth, padding.top + graphHeight);
+                ctx.stroke();
+
+                // Időtengely
+                const totalSec = isDataEmpty ? 60 : Math.max(10, Math.ceil((data.length * 100 * (step || 1)) / 1000));
+                ctx.fillStyle = '#888'; ctx.font = '11px sans-serif'; ctx.textAlign = 'center';
+                ctx.fillText('0s', padding.left, padding.top + graphHeight + 18);
+                ctx.fillText((totalSec * 0.5).toFixed(0) + 's', padding.left + graphWidth * 0.5, padding.top + graphHeight + 18);
+                ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 18);
 
                 // Referencia vonal dB-ben
-                const refDb = rmsToDb(configData.reference_rms);
+                const refDb = configData.reference_rms ? rmsToDb(configData.reference_rms) : 94.0;
                 const refY = getYDb(refDb);
-                ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 5]);
+                ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
                 ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
-                ctx.fillStyle = '#f44336'; ctx.textAlign = 'left';
-                ctx.fillText('Ref: ' + Math.round(refDb) + 'dB', padding.left + 5, refY - 4);
+                ctx.fillStyle = '#f44336'; ctx.textAlign = 'left'; ctx.font = 'bold 11px sans-serif';
+                ctx.fillText('Ref: ' + Math.round(refDb) + ' dB', padding.left + 6, refY - 5);
 
                 // Alapzaj vonal dB-ben
-                const bgDb = rmsToDb(configData.background_rms);
+                const bgDb = configData.background_rms ? rmsToDb(configData.background_rms) : 48.0;
                 const bgY = getYDb(bgDb);
-                ctx.strokeStyle = '#4caf50'; ctx.setLineDash([5, 5]);
+                ctx.strokeStyle = '#4caf50'; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
                 ctx.beginPath(); ctx.moveTo(padding.left, bgY); ctx.lineTo(padding.left + graphWidth, bgY); ctx.stroke();
+                ctx.fillStyle = '#4caf50'; ctx.textAlign = 'left'; ctx.font = '10px sans-serif';
+                ctx.fillText('Bg: ' + Math.round(bgDb) + ' dB', padding.left + 6, bgY - 4);
                 ctx.setLineDash([]);
 
-                // Halvány RPM görbe
+                if (isDataEmpty) {
+                    ctx.fillStyle = '#555'; ctx.font = 'italic 14px sans-serif'; ctx.textAlign = 'center';
+                    ctx.fillText('MÉRÉSRE KÉSZ — Nyomd meg a START MEASUREMENT gombot', padding.left + graphWidth / 2, padding.top + graphHeight / 2);
+                    ctx.restore();
+                    return;
+                }
+
+                const stepX = (data.length > 1) ? (graphWidth / (data.length - 1)) : graphWidth;
+                const getX = (i) => padding.left + (data.length > 1 ? i * stepX : graphWidth / 2);
+
+                // Szünetek
+                if (pausedData && pausedData.length > 0) {
+                    ctx.fillStyle = 'rgba(255, 152, 0, 0.15)';
+                    let inPause = false, startX = 0;
+                    for (let i = 0; i < pausedData.length; i++) {
+                        if (pausedData[i] && !inPause) { inPause = true; startX = getX(i); }
+                        else if (!pausedData[i] && inPause) {
+                            inPause = false; let endX = getX(i);
+                            ctx.fillRect(startX, padding.top, endX - startX, graphHeight);
+                        }
+                    }
+                    if (inPause) ctx.fillRect(startX, padding.top, getX(pausedData.length - 1) - startX, graphHeight);
+                }
+
+                // RPM görbe
                 if (freqData && freqData.length > 0 && configData.rpm_mode > 0) {
                     const blades = configData.prop_blades || 2;
                     const maxRpm = configData.max_rpm_limit || 10000;
-                    ctx.strokeStyle = 'rgba(33, 150, 243, 0.25)'; ctx.lineWidth = 1; ctx.setLineDash([2, 2]); ctx.beginPath();
+                    ctx.strokeStyle = 'rgba(33, 150, 243, 0.35)'; ctx.lineWidth = 1.5; ctx.setLineDash([3, 3]); ctx.beginPath();
                     let firstRpm = true;
                     freqData.forEach((f, i) => {
                         if (f > 0) {
@@ -3211,69 +3404,131 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     ctx.stroke(); ctx.setLineDash([]);
                 }
 
-                // dB SPL Hangnyomás görbe
-                ctx.strokeStyle = '#00e676'; ctx.lineWidth = 2; ctx.beginPath();
+                // Területkitöltés (Gradient)
+                if (data.length > 1) {
+                    const grad = ctx.createLinearGradient(0, padding.top, 0, padding.top + graphHeight);
+                    grad.addColorStop(0, 'rgba(0, 230, 118, 0.35)');
+                    grad.addColorStop(1, 'rgba(0, 230, 118, 0.02)');
+                    ctx.fillStyle = grad;
+                    ctx.beginPath();
+                    ctx.moveTo(getX(0), padding.top + graphHeight);
+                    data.forEach((v, i) => {
+                        const db = rmsToDb(v);
+                        ctx.lineTo(getX(i), getYDb(db));
+                    });
+                    ctx.lineTo(getX(data.length - 1), padding.top + graphHeight);
+                    ctx.closePath();
+                    ctx.fill();
+                }
+
+                // dB SPL Hangnyomás főkörvonal
+                ctx.strokeStyle = '#00e676'; ctx.lineWidth = 2.5; ctx.beginPath();
                 data.forEach((v, i) => { 
                     const db = rmsToDb(v);
-                    const x = getX(i); 
-                    const y = getYDb(db); 
+                    const x = getX(i), y = getYDb(db); 
                     if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); 
                 });
                 ctx.stroke();
 
+                // Aktuális mérési fej pont
+                if (data.length > 0) {
+                    const lastIdx = data.length - 1;
+                    const lastDb = rmsToDb(data[lastIdx]);
+                    const lx = getX(lastIdx), ly = getYDb(lastDb);
+                    ctx.fillStyle = '#00e676'; ctx.beginPath(); ctx.arc(lx, ly, 4, 0, Math.PI * 2); ctx.fill();
+                    ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+                }
+
+                // Remaining pontszám görbe
                 if (remData && remData.length > 0) {
-                    ctx.strokeStyle = '#ff9800'; ctx.setLineDash([3, 3]); ctx.beginPath();
-                    remData.forEach((v, i) => { const x = getX(i); const y = padding.top + graphHeight - (v * (graphHeight / 10)); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+                    ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 1.8; ctx.setLineDash([4, 3]); ctx.beginPath();
+                    remData.forEach((v, i) => {
+                        const x = getX(i);
+                        const y = padding.top + graphHeight - (v * (graphHeight / 10));
+                        if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                    });
                     ctx.stroke(); ctx.setLineDash([]);
                 }
+                ctx.restore();
                 return;
             }
 
             // --- RMS NÉZET ---
-            let maxRMS = configData.reference_rms * 1.1;
-            if (maxRMS < 1000) maxRMS = 1000;
-            for (let i = 0; i < data.length; i++) {
-                if (data[i] > maxRMS) maxRMS = data[i];
+            let maxRMS = (configData.reference_rms || 30000) * 1.15;
+            if (maxRMS < 2000) maxRMS = 2000;
+            if (data && data.length > 0) {
+                for (let i = 0; i < data.length; i++) {
+                    if (data[i] > maxRMS) maxRMS = data[i] * 1.1;
+                }
             }
             const getY = (v) => padding.top + graphHeight - (v * (graphHeight / maxRMS));
 
-            ctx.strokeStyle = '#333'; ctx.lineWidth = 1; ctx.beginPath();
+            // Rács és skála
+            ctx.strokeStyle = '#282828'; ctx.lineWidth = 1;
+            [0, 0.25, 0.5, 0.75, 1.0].forEach(ratio => {
+                const y = padding.top + graphHeight * (1.0 - ratio);
+                const val = Math.round(maxRMS * ratio);
+                ctx.fillStyle = '#888'; ctx.font = '11px sans-serif'; ctx.textAlign = 'right';
+                ctx.fillText(val > 9999 ? (val/1000).toFixed(0) + 'k' : val, padding.left - 5, y + 4);
+                ctx.beginPath(); ctx.moveTo(padding.left, y); ctx.lineTo(padding.left + graphWidth, y); ctx.stroke();
+            });
+
+            ctx.strokeStyle = '#444'; ctx.lineWidth = 1;
+            ctx.beginPath();
             ctx.moveTo(padding.left, padding.top); ctx.lineTo(padding.left, padding.top + graphHeight);
-            ctx.lineTo(padding.left + graphWidth, padding.top + graphHeight); ctx.stroke();
-            ctx.fillStyle = '#888'; ctx.font = '10px sans-serif'; ctx.textAlign = 'right';
-            ctx.fillText(Math.round(maxRMS), padding.left - 5, padding.top + 5); ctx.fillText('0', padding.left - 5, padding.top + graphHeight);
-            ctx.textAlign = 'center';
-            const totalSec = (data.length * 100 * (step || 1)) / 1000; 
-            ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
-            ctx.lineWidth = 1;
-            
-            // 3-pontos kalibrációs vonalak rajzolása
-            if (configData.trained_points) {
-                configData.trained_points.forEach((p, i) => {
-                    if (p.rms > 0) {
-                        const py = getY(p.rms);
-                        ctx.strokeStyle = ['#00e676', '#ff9800', '#f44336'][i];
-                        ctx.setLineDash([2, 2]);
-                        ctx.beginPath(); ctx.moveTo(padding.left, py); ctx.lineTo(padding.left + graphWidth, py); ctx.stroke();
-                        ctx.fillStyle = ctx.strokeStyle; ctx.textAlign = 'left';
-                        ctx.fillText([9.5, 6, 3][i] + ' pt', padding.left + 5, py - 5);
-                    }
-                });
-            } else {
-                const refY = getY(configData.reference_rms);
-                ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 5]);
-                ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
-            }
-            const bgY = getY(configData.background_rms);
-            ctx.strokeStyle = '#4caf50'; ctx.setLineDash([5, 5]);
+            ctx.lineTo(padding.left + graphWidth, padding.top + graphHeight);
+            ctx.stroke();
+
+            // Időtengely
+            const totalSec = isDataEmpty ? 60 : Math.max(10, Math.ceil((data.length * 100 * (step || 1)) / 1000));
+            ctx.fillStyle = '#888'; ctx.font = '11px sans-serif'; ctx.textAlign = 'center';
+            ctx.fillText('0s', padding.left, padding.top + graphHeight + 18);
+            ctx.fillText((totalSec * 0.5).toFixed(0) + 's', padding.left + graphWidth * 0.5, padding.top + graphHeight + 18);
+            ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 18);
+
+            // Referencia és alapzaj
+            const refY = getY(configData.reference_rms || 30000);
+            ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
+            ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
+            ctx.fillStyle = '#f44336'; ctx.textAlign = 'left'; ctx.font = 'bold 11px sans-serif';
+            ctx.fillText('Ref: ' + Math.round(configData.reference_rms || 30000), padding.left + 6, refY - 5);
+
+            const bgY = getY(configData.background_rms || 500);
+            ctx.strokeStyle = '#4caf50'; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
             ctx.beginPath(); ctx.moveTo(padding.left, bgY); ctx.lineTo(padding.left + graphWidth, bgY); ctx.stroke();
+            ctx.fillStyle = '#4caf50'; ctx.textAlign = 'left'; ctx.font = '10px sans-serif';
+            ctx.fillText('Bg: ' + Math.round(configData.background_rms || 500), padding.left + 6, bgY - 4);
             ctx.setLineDash([]);
-            
-            // Halvány RPM görbe
+
+            if (isDataEmpty) {
+                ctx.fillStyle = '#555'; ctx.font = 'italic 14px sans-serif'; ctx.textAlign = 'center';
+                ctx.fillText('MÉRÉSRE KÉSZ — Nyomd meg a START MEASUREMENT gombot', padding.left + graphWidth / 2, padding.top + graphHeight / 2);
+                ctx.restore();
+                return;
+            }
+
+            const stepX = (data.length > 1) ? (graphWidth / (data.length - 1)) : graphWidth;
+            const getX = (i) => padding.left + (data.length > 1 ? i * stepX : graphWidth / 2);
+
+            // Szünetek
+            if (pausedData && pausedData.length > 0) {
+                ctx.fillStyle = 'rgba(255, 152, 0, 0.15)';
+                let inPause = false, startX = 0;
+                for (let i = 0; i < pausedData.length; i++) {
+                    if (pausedData[i] && !inPause) { inPause = true; startX = getX(i); }
+                    else if (!pausedData[i] && inPause) {
+                        inPause = false; let endX = getX(i);
+                        ctx.fillRect(startX, padding.top, endX - startX, graphHeight);
+                    }
+                }
+                if (inPause) ctx.fillRect(startX, padding.top, getX(pausedData.length - 1) - startX, graphHeight);
+            }
+
+            // RPM görbe
             if (freqData && freqData.length > 0 && configData.rpm_mode > 0) {
                 const blades = configData.prop_blades || 2;
                 const maxRpm = configData.max_rpm_limit || 10000;
-                ctx.strokeStyle = 'rgba(33, 150, 243, 0.25)'; ctx.lineWidth = 1; ctx.setLineDash([2, 2]); ctx.beginPath();
+                ctx.strokeStyle = 'rgba(33, 150, 243, 0.35)'; ctx.lineWidth = 1.5; ctx.setLineDash([3, 3]); ctx.beginPath();
                 let firstRpm = true;
                 freqData.forEach((f, i) => {
                     if (f > 0) {
@@ -3287,14 +3542,44 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 ctx.stroke(); ctx.setLineDash([]);
             }
 
-            ctx.strokeStyle = '#4169e1'; ctx.lineWidth = 2; ctx.beginPath();
-            data.forEach((v, i) => { const x = getX(i); const y = getY(v); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+            // Területkitöltés
+            if (data.length > 1) {
+                const grad = ctx.createLinearGradient(0, padding.top, 0, padding.top + graphHeight);
+                grad.addColorStop(0, 'rgba(33, 150, 243, 0.35)');
+                grad.addColorStop(1, 'rgba(33, 150, 243, 0.02)');
+                ctx.fillStyle = grad;
+                ctx.beginPath();
+                ctx.moveTo(getX(0), padding.top + graphHeight);
+                data.forEach((v, i) => { ctx.lineTo(getX(i), getY(v)); });
+                ctx.lineTo(getX(data.length - 1), padding.top + graphHeight);
+                ctx.closePath();
+                ctx.fill();
+            }
+
+            // Fő RMS vonal
+            ctx.strokeStyle = '#2196F3'; ctx.lineWidth = 2.5; ctx.beginPath();
+            data.forEach((v, i) => { const x = getX(i), y = getY(v); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
             ctx.stroke();
+
+            // Aktuális pont
+            if (data.length > 0) {
+                const lastIdx = data.length - 1;
+                const lx = getX(lastIdx), ly = getY(data[lastIdx]);
+                ctx.fillStyle = '#2196F3'; ctx.beginPath(); ctx.arc(lx, ly, 4, 0, Math.PI * 2); ctx.fill();
+                ctx.strokeStyle = '#fff'; ctx.lineWidth = 1.5; ctx.stroke();
+            }
+
+            // Remaining pontszám
             if (remData && remData.length > 0) {
-                ctx.strokeStyle = '#ff9800'; ctx.setLineDash([3, 3]); ctx.beginPath();
-                remData.forEach((v, i) => { const x = getX(i); const y = padding.top + graphHeight - (v * (graphHeight / 10)); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+                ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 1.8; ctx.setLineDash([4, 3]); ctx.beginPath();
+                remData.forEach((v, i) => {
+                    const x = getX(i);
+                    const y = padding.top + graphHeight - (v * (graphHeight / 10));
+                    if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+                });
                 ctx.stroke(); ctx.setLineDash([]);
             }
+            ctx.restore();
         }
 
         function shortenRound(r) {
@@ -3371,147 +3656,6 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 inp.value = cur + 1;
                 if (document.getElementById('plt-name')) document.getElementById('plt-name').value = "";
                 savePilot();
-            }
-        }
-
-        let speechRecognizer = null;
-
-        function startVoiceInput() {
-            const statusBox = document.getElementById('voice-status');
-            const btn = document.getElementById('voice-btn');
-            const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-            if (!SpeechRec) {
-                alert("A böngésződ nem támogatja a közvetlen hangfelismerést. Nyisd meg az oldalt Chrome vagy Safari böngészőben!");
-                return;
-            }
-
-            try {
-                if (speechRecognizer) speechRecognizer.abort();
-                speechRecognizer = new SpeechRec();
-                speechRecognizer.continuous = false;
-                speechRecognizer.interimResults = false;
-                speechRecognizer.lang = 'hu-HU';
-
-                if (statusBox) {
-                    statusBox.innerHTML = "🔴 <b>Hallgatom...</b> Mondd be: <i>pl. 'Hármas pilóta Kovács János Ismert 1'</i>";
-                    statusBox.style.display = "block";
-                }
-                if (btn) btn.style.background = "#880e4f";
-
-                speechRecognizer.onresult = (event) => {
-                    const transcript = event.results[0][0].transcript.trim();
-                    parseVoiceInput(transcript);
-                };
-
-                speechRecognizer.onerror = (event) => {
-                    console.error("Speech error:", event.error);
-                    if (statusBox) {
-                        statusBox.innerHTML = `<span style='color:#f44336;'>Nem sikerült a felismerés (${event.error}). Próbáld újra!</span>`;
-                        setTimeout(() => { statusBox.style.display = "none"; }, 3000);
-                    }
-                    if (btn) btn.style.background = "#e91e63";
-                };
-
-                speechRecognizer.onend = () => {
-                    if (btn) btn.style.background = "#e91e63";
-                };
-
-                speechRecognizer.start();
-            } catch (e) {
-                console.error(e);
-                if (btn) btn.style.background = "#e91e63";
-            }
-        }
-
-        function startVoiceField(field) {
-            const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
-            if (!SpeechRec) { alert("A böngésződ nem támogatja a hangfelismerést."); return; }
-            const rec = new SpeechRec();
-            rec.lang = 'hu-HU';
-            rec.onresult = (e) => {
-                const txt = e.results[0][0].transcript.trim();
-                if (field === 'name') {
-                    const inp = document.getElementById('plt-name');
-                    if (inp) { inp.value = txt.charAt(0).toUpperCase() + txt.slice(1); savePilot(); }
-                }
-            };
-            rec.start();
-        }
-
-        function parseVoiceInput(text) {
-            const statusBox = document.getElementById('voice-status');
-            let raw = text.toLowerCase();
-            let parsedNum = null;
-            let parsedName = "";
-            let parsedRound = null;
-
-            const numWords = {
-                "egy": 1, "egyes": 1, "kettő": 2, "kettes": 2, "két": 2, "három": 3, "hármas": 3,
-                "négy": 4, "négyes": 4, "öt": 5, "ötös": 5, "hat": 6, "hatos": 6,
-                "hét": 7, "hetes": 7, "nyolc": 8, "nyolcas": 8, "kilenc": 9, "kilences": 9, "tíz": 10, "tízes": 10
-            };
-
-            if (raw.includes("freestyle") || raw.includes("szabad") || raw.includes("zenés") || raw.includes("zene")) {
-                parsedRound = "Freestyle";
-            } else if (raw.includes("ismeretlen 2") || raw.includes("unknown 2")) {
-                parsedRound = "Unknown 2";
-            } else if (raw.includes("ismeretlen 1") || raw.includes("unknown 1") || raw.includes("ismeretlen")) {
-                parsedRound = "Unknown 1";
-            } else if (raw.includes("ismert 2") || raw.includes("known 2")) {
-                parsedRound = "Known 2";
-            } else if (raw.includes("ismert 1") || raw.includes("known 1") || raw.includes("ismert")) {
-                parsedRound = "Known 1";
-            } else if (raw.includes("teszt") || raw.includes("test")) {
-                parsedRound = "Test";
-            }
-
-            const numMatch = raw.match(/\b\d+\b/);
-            if (numMatch) {
-                parsedNum = parseInt(numMatch[0]);
-            } else {
-                for (const [w, n] of Object.entries(numWords)) {
-                    if (new RegExp(`\\b${w}\\b`).test(raw)) {
-                        parsedNum = n;
-                        break;
-                    }
-                }
-            }
-
-            let nameClean = text;
-            const removePatterns = [
-                /\b(pilóta|versenyző|pilot|sorszám|szám|számú)\b/gi,
-                /\b(ismert 1|ismert 2|ismeretlen 1|ismeretlen 2|freestyle|teszt|known 1|known 2|unknown 1|unknown 2|test)\b/gi,
-                /\b(egy|egyes|kettő|kettes|két|három|hármas|négy|négyes|öt|ötös|hat|hatos|hét|hetes|nyolc|nyolcas|kilenc|kilences|tíz|tízes)\b/gi,
-                /\b\d+\b/g
-            ];
-
-            removePatterns.forEach(p => {
-                nameClean = nameClean.replace(p, "");
-            });
-            nameClean = nameClean.replace(/[,.-]/g, " ").replace(/\s+/g, " ").trim();
-
-            if (nameClean.length > 0) {
-                parsedName = nameClean.split(' ').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ');
-            }
-
-            if (parsedNum !== null) {
-                const inpNum = document.getElementById('plt-num');
-                if (inpNum) inpNum.value = parsedNum;
-            }
-            if (parsedName.length > 0) {
-                const inpName = document.getElementById('plt-name');
-                if (inpName) inpName.value = parsedName;
-            }
-            if (parsedRound !== null) {
-                const selRnd = document.getElementById('plt-round');
-                if (selRnd) selRnd.value = parsedRound;
-            }
-
-            savePilot();
-
-            if (statusBox) {
-                statusBox.innerHTML = `✅ <b>Felismerve:</b> "${text}"<br><span style='color:#00e676;'>Beállítva: #${parsedNum || 1} ${parsedName || ""} (${parsedRound || "Known 1"})</span>`;
-                setTimeout(() => { statusBox.style.display = "none"; }, 4000);
             }
         }
 
@@ -4033,6 +4177,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 const refRms = (configData && configData.reference_rms && configData.reference_rms > 0) ? configData.reference_rms : 30000;
                 
                 const meterVal = document.getElementById('meter-val');
+                const meterValBadge = document.getElementById('meter-val-badge');
                 const meterFill = document.getElementById('meter-fill');
                 const meterRefLine = document.getElementById('meter-ref-line');
                 
@@ -4040,8 +4185,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     if (chartMode === 'db') {
                         const curDb = rmsToDb(curRms);
                         meterVal.innerText = Math.round(curDb) + 'dB';
+                        if (meterValBadge) meterValBadge.innerText = curDb.toFixed(1) + ' dB';
                     } else {
                         meterVal.innerText = curRms > 9999 ? (curRms/1000).toFixed(1) + 'k' : Math.round(curRms);
+                        if (meterValBadge) meterValBadge.innerText = (curRms > 9999 ? (curRms/1000).toFixed(1) + 'k' : Math.round(curRms)) + ' RMS';
                     }
                 }
                 if (meterFill && refRms > 0) {
@@ -4132,12 +4279,23 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                         }
                     }
                 }
+                updateRemoteDiagnostic({
+                    enabled: data.remote_enabled,
+                    connected: data.remote_connected,
+                    last_seen_sec: data.remote_last_seen_sec,
+                    paired_mac: data.remote_paired_mac,
+                    channel: data.remote_channel,
+                    last_button: data.remote_last_button,
+                    last_button_name: data.remote_last_button_name,
+                    last_button_ago_sec: data.remote_last_button_ago_sec
+                });
                 if (document.getElementById('sys-remote-status-net-admin')) {
                     if (!data.remote_enabled) {
                         document.getElementById('sys-remote-status-net-admin').innerHTML = "<span style='color:#888;'>Disabled</span>";
                     } else if (data.remote_connected) {
                         const macInfo = (data.remote_paired_mac && data.remote_paired_mac !== '-') ? ` (${data.remote_paired_mac}, Ch: ${data.remote_channel || 1})` : '';
-                        document.getElementById('sys-remote-status-net-admin').innerHTML = "<span style='color:#00e676;'>Connected" + macInfo + "</span>";
+                        const btnInfo = (data.remote_last_button && data.remote_last_button !== '-' && data.remote_last_button !== 'NONE') ? ` [${data.remote_last_button_name || data.remote_last_button}]` : '';
+                        document.getElementById('sys-remote-status-net-admin').innerHTML = "<span style='color:#00e676;'>Connected" + macInfo + btnInfo + "</span>";
                     } else {
                         const lastSec = (data.remote_last_seen_sec !== undefined && data.remote_last_seen_sec >= 0) ? ` (${data.remote_last_seen_sec}s ago)` : "";
                         const macInfo = (data.remote_paired_mac && data.remote_paired_mac !== '-') ? ` [${data.remote_paired_mac}]` : '';
@@ -4268,10 +4426,83 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             if (btn) { btn.disabled = false; btn.innerText = "Test Cloud Connection"; }
         }
 
+        function updateRemoteDiagnostic(rem) {
+            if (!rem) return;
+            const diagBox = document.getElementById('remote-diag-info');
+            const bStart = document.getElementById('rc-btn-start');
+            const bPause = document.getElementById('rc-btn-pause');
+            const bStop = document.getElementById('rc-btn-stop');
+            
+            if (diagBox) {
+                let statusHtml = "";
+                if (!rem.enabled) {
+                    statusHtml = `<b>Status:</b> <span style="color:#888; font-weight:bold;">❌ Disabled</span><br>`;
+                } else if (rem.connected) {
+                    const lastSeen = (rem.last_seen_sec !== undefined && rem.last_seen_sec >= 0) ? `${rem.last_seen_sec} s ago` : 'now';
+                    const macInfo = (rem.paired_mac && rem.paired_mac !== '-') ? rem.paired_mac : 'Unknown';
+                    statusHtml = `<b>Status:</b> <span style="color:#00e676; font-weight:bold;">🟢 Connected / Active (Online)</span><br>`;
+                    statusHtml += `<b>Heartbeat:</b> <span style="color:#eee;">${lastSeen}</span> (Ch: ${rem.channel || 1})<br>`;
+                    if (macInfo !== '-') {
+                        statusHtml += `<b>Remote MAC:</b> <span style="color:#80d8ff; font-family:monospace; font-size:0.9em;">${macInfo}</span><br>`;
+                    }
+                } else {
+                    const lastSeen = (rem.last_seen_sec !== undefined && rem.last_seen_sec >= 0) ? `${rem.last_seen_sec} s ago` : 'never';
+                    const macInfo = (rem.paired_mac && rem.paired_mac !== '-') ? rem.paired_mac : '-';
+                    statusHtml = `<b>Status:</b> <span style="color:#ff9800; font-weight:bold;">🟠 Disconnected / Sleeping (Offline)</span><br>`;
+                    statusHtml += `<b>Last seen:</b> <span style="color:#aaa;">${lastSeen}</span><br>`;
+                    if (macInfo !== '-') {
+                        statusHtml += `<b>Last MAC:</b> <span style="color:#aaa; font-family:monospace; font-size:0.9em;">${macInfo}</span><br>`;
+                    }
+                }
+                
+                let btnText = "<span style='color:#777;'>None</span>";
+                if (rem.last_button && rem.last_button !== '-' && rem.last_button !== 'NONE') {
+                    const ago = (rem.last_button_ago_sec !== undefined && rem.last_button_ago_sec >= 0) ? ` (${rem.last_button_ago_sec} s ago)` : '';
+                    const btnName = rem.last_button_name || rem.last_button;
+                    let btnColor = "#00e676";
+                    if (rem.last_button === 'P') btnColor = "#ff9800";
+                    if (rem.last_button === 'E') btnColor = "#f44336";
+                    if (rem.last_button === 'O') btnColor = "#ab47bc";
+                    btnText = `<span style="color:${btnColor}; font-weight:bold;">${btnName}</span>${ago}`;
+                }
+                statusHtml += `<b>Last Pressed Button:</b> ${btnText}`;
+                diagBox.innerHTML = statusHtml;
+            }
+            
+            const defaultStyle = "flex:1; text-align:center; padding:8px 4px; border-radius:6px; background:#222; border:1px solid #444; color:#666; font-weight:bold; font-size:0.85em; transition:all 0.2s ease;";
+            if (bStart) bStart.style.cssText = defaultStyle;
+            if (bPause) bPause.style.cssText = defaultStyle;
+            if (bStop) bStop.style.cssText = defaultStyle;
+            
+            const lastBtn = rem.last_button;
+            const isRecent = (rem.last_button_ago_sec !== undefined && rem.last_button_ago_sec >= 0 && rem.last_button_ago_sec <= 3);
+            
+            if (lastBtn === 'S' && bStart) {
+                if (isRecent) {
+                    bStart.style.cssText = defaultStyle + "background:#00e676; border:1px solid #00e676; color:#000; box-shadow:0 0 12px #00e676; transform:scale(1.03);";
+                } else {
+                    bStart.style.cssText = defaultStyle + "background:#1b5e20; border:1px solid #00e676; color:#00e676;";
+                }
+            } else if (lastBtn === 'P' && bPause) {
+                if (isRecent) {
+                    bPause.style.cssText = defaultStyle + "background:#ff9800; border:1px solid #ff9800; color:#000; box-shadow:0 0 12px #ff9800; transform:scale(1.03);";
+                } else {
+                    bPause.style.cssText = defaultStyle + "background:#e65100; border:1px solid #ff9800; color:#ff9800;";
+                }
+            } else if (lastBtn === 'E' && bStop) {
+                if (isRecent) {
+                    bStop.style.cssText = defaultStyle + "background:#f44336; border:1px solid #f44336; color:#fff; box-shadow:0 0 12px #f44336; transform:scale(1.03);";
+                } else {
+                    bStop.style.cssText = defaultStyle + "background:#b71c1c; border:1px solid #f44336; color:#f44336;";
+                }
+            }
+        }
+
         async function fetchStats() {
             try {
                 const response = await fetch('/api/stats');
                 const data = await response.json();
+                if (data.remote) updateRemoteDiagnostic(data.remote);
                 if(document.getElementById('sta-info')) {
                     const sta = data.sta;
                     let staText = "";
@@ -4355,6 +4586,22 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 configData = c;
             } catch (e) { console.error(e); }
         }
+        function toggleKiosk() {
+            if (!document.fullscreenElement && !document.webkitFullscreenElement) {
+                if (document.documentElement.requestFullscreen) {
+                    document.documentElement.requestFullscreen().catch(() => {});
+                } else if (document.documentElement.webkitRequestFullscreen) {
+                    document.documentElement.webkitRequestFullscreen();
+                }
+            } else {
+                if (document.exitFullscreen) {
+                    document.exitFullscreen().catch(() => {});
+                } else if (document.webkitExitFullscreen) {
+                    document.webkitExitFullscreen();
+                }
+            }
+        }
+        window.addEventListener('resize', () => { if (typeof redrawCharts === 'function') redrawCharts(); });
         window.onload = () => { fetchConfig(); fetchPilot(); fetchDataLoop(); fetchStats(); setInterval(fetchStats, 5000); };
     </script>
     <div id="debug-log-bar" style="position:fixed; bottom:0; left:0; right:0; background:rgba(0,0,0,0.92); border-top:1px solid #444; color:#00e676; font-family:monospace; font-size:9px; padding:1px 6px; z-index:99999; max-height:28px; overflow-y:auto; box-sizing:border-box;">
@@ -4566,18 +4813,27 @@ void setupWebserver() {
     remoteObj["enabled"] = espNowEnabled;
     remoteObj["connected"] = isRemoteConn;
     remoteObj["last_seen_sec"] = (lastRemoteSeenMs > 0) ? ((millis() - lastRemoteSeenMs) / 1000) : -1;
+    // Nincs párosítás: ez az utolsó látott távirányító MAC-je, csak
+    // tájékoztatásul. A JSON kulcsok neve a webes felület miatt marad.
     char pairedMacStr[18] = "-";
-    if (hasPairedRemote) {
+    if (hasSeenRemote) {
       snprintf(pairedMacStr, sizeof(pairedMacStr), "%02X:%02X:%02X:%02X:%02X:%02X",
-               pairedRemoteMac[0], pairedRemoteMac[1], pairedRemoteMac[2],
-               pairedRemoteMac[3], pairedRemoteMac[4], pairedRemoteMac[5]);
+               lastRemoteMac[0], lastRemoteMac[1], lastRemoteMac[2],
+               lastRemoteMac[3], lastRemoteMac[4], lastRemoteMac[5]);
     }
     uint8_t curEspNowCh = 0;
     wifi_second_chan_t secChDiag;
     esp_wifi_get_channel(&curEspNowCh, &secChDiag);
     remoteObj["paired_mac"] = pairedMacStr;
-    remoteObj["has_paired"] = hasPairedRemote;
+    remoteObj["has_paired"] = hasSeenRemote;
     remoteObj["channel"] = curEspNowCh;
+    char btnCode[2] = { lastRemoteBtn ? lastRemoteBtn : '-', 0 };
+    remoteObj["last_button"] = btnCode;
+    remoteObj["last_button_name"] = (lastRemoteBtn == 'S') ? "START" :
+                                    (lastRemoteBtn == 'P') ? "PAUSE" :
+                                    (lastRemoteBtn == 'E') ? "STOP" :
+                                    (lastRemoteBtn == 'O') ? "OFF / SLEEP" : "-";
+    remoteObj["last_button_ago_sec"] = (lastRemoteBtnMs > 0) ? ((millis() - lastRemoteBtnMs) / 1000) : -1;
 
     JsonArray stations = doc.createNestedArray("stations");
     wifi_sta_list_t stationList;
@@ -4905,18 +5161,26 @@ void setupWebserver() {
     doc["remote_enabled"] = espNowEnabled;
     doc["remote_connected"] = isRemoteConn;
     doc["remote_last_seen_sec"] = (lastRemoteSeenMs > 0) ? ((millis() - lastRemoteSeenMs) / 1000) : -1;
+    // Nincs párosítás: az utolsó látott távirányító MAC-je, tájékoztatásul.
     char pairedMacStrState[18] = "-";
-    if (hasPairedRemote) {
+    if (hasSeenRemote) {
       snprintf(pairedMacStrState, sizeof(pairedMacStrState), "%02X:%02X:%02X:%02X:%02X:%02X",
-               pairedRemoteMac[0], pairedRemoteMac[1], pairedRemoteMac[2],
-               pairedRemoteMac[3], pairedRemoteMac[4], pairedRemoteMac[5]);
+               lastRemoteMac[0], lastRemoteMac[1], lastRemoteMac[2],
+               lastRemoteMac[3], lastRemoteMac[4], lastRemoteMac[5]);
     }
     uint8_t curEspNowChState = 0;
     wifi_second_chan_t secChState;
     esp_wifi_get_channel(&curEspNowChState, &secChState);
     doc["remote_paired_mac"] = pairedMacStrState;
-    doc["remote_has_paired"] = hasPairedRemote;
+    doc["remote_has_paired"] = hasSeenRemote;
     doc["remote_channel"] = curEspNowChState;
+    char btnCodeState[2] = { lastRemoteBtn ? lastRemoteBtn : '-', 0 };
+    doc["remote_last_button"] = btnCodeState;
+    doc["remote_last_button_name"] = (lastRemoteBtn == 'S') ? "START" :
+                                     (lastRemoteBtn == 'P') ? "PAUSE" :
+                                     (lastRemoteBtn == 'E') ? "STOP" :
+                                     (lastRemoteBtn == 'O') ? "OFF / SLEEP" : "-";
+    doc["remote_last_button_ago_sec"] = (lastRemoteBtnMs > 0) ? ((millis() - lastRemoteBtnMs) / 1000) : -1;
 
     // Becsült pontszám fizikailag helyes háttérzaj-kivonással
     float ratio = 0.0f;
@@ -5230,12 +5494,18 @@ void setupWebserver() {
     }
   });
 
+  // Párosítás már nincs; ez a végpont csak a RAM-beli távirányító-állapotot
+  // nullázza (utolsó látott MAC + link), diagnosztikai célból.
   server.on("/api/remote/unpair", HTTP_POST, [](AsyncWebServerRequest *request){
-    hasPairedRemote = false;
-    memset(pairedRemoteMac, 0xFF, 6);
-    prefs.remove("remMac");
-    Serial.println("[ESP-NOW] Remote párosítás törölve az admin felületről.");
-    request->send(200, "application/json", "{\"status\":\"ok\", \"message\":\"Remote unpaired\"}");
+    hasSeenRemote = false;
+    memset(lastRemoteMac, 0, 6);
+    lastRemoteSeenMs = 0;
+    lastRemoteBtn = 0;
+    lastRemoteBtnMs = 0;
+    remoteLinkWasUp = false;
+    memset(seenRemoteSeqMs, 0, sizeof(seenRemoteSeqMs));
+    Serial.println("[ESP-NOW] Remote allapot nullazva az admin feluletrol.");
+    request->send(200, "application/json", "{\"status\":\"ok\", \"message\":\"Remote state reset\"}");
   });
 
   // Buzzer teszthang és hangerő azonnali beállítása
@@ -5680,9 +5950,12 @@ void showO()
   showDigit(0, false);
 }
 
+// Visszajelzés arról, hogy a távirányító kapcsolatba lépett a mérőegységgel.
+// FIGYELEM: blokkoló (delay + beep), ezért CSAK a loop()-ból hívható,
+// soha nem az ESP-NOW vételi callbackből.
 void pairingSuccessFeedback()
 {
-  // 16. Sikerjelzés: P-O-P a kijelzőn és "ti ta ti ti tá" hangjelzés
+  // P-O-P a kijelzőn és "ti ta ti ti tá" hangjelzés
   showP(); updateDisplayFromLoop();
   beep(80); delay(40);
   showO(); updateDisplayFromLoop();
@@ -6293,21 +6566,6 @@ void sendDataToSupabase()
   cloudLastWifiSsid = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : "Nincs kapcsolat";
   cloudLastLocalIp = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "0.0.0.0";
 
-  // Ha nincs aktív WiFi kapcsolat (STA), felhős mentés kihagyva (azonnali helyi mentés készül késleltetés nélkül)
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Nincs aktiv WiFi kapcsolat (STA), felhos mentes kihagyva, azonnali helyi mentes keszul.");
-    cloudUploadStatus = "no_wifi";
-    cloudLastHttpCode = 0;
-    cloudResolvedIp = "Nincs WiFi (STA)";
-    cloudUploadError = "Nincs aktív WiFi kapcsolat (Kliens nincs csatlakozva routerhez/hotspothoz).";
-    cloudResponseBody = "";
-  }
-
-  String targetHost = "";
-  cloudResolvedIp = resolveHostFromUrl(SUPABASE_URL, targetHost);
-  Serial.printf("Supabase cél: %s (IP: %s)\n", targetHost.c_str(), cloudResolvedIp.c_str());
-
-  // A mérés végén a JSON összeállítása nagy memóriát igényelhet
   Serial.printf("Adatok mentése indult... (pontok: %d)\n", dataPointCount);
   
   int step = (dataPointCount > 300) ? (dataPointCount / 150) : 1;
@@ -6381,8 +6639,35 @@ void sendDataToSupabase()
 
   cloudLastPayloadSize = json.length();
 
-  Serial.println("Mentés helyi fájlrendszerbe...");
+  // AZONNALI HELYI MENTÉS A LITTLEFS TÁROLÓBA
+  Serial.println("Mentés helyi fájlrendszerbe (/measurements.log és /last_measurement.json)...");
   saveMeasurementToLocal(json);
+
+  // Ha manuális mentés mód van kiválasztva (uploadMode != 0)
+  if (uploadMode != 0) {
+    Serial.println("Manuális/Helyi mentés mód aktív (uploadMode != 0), felhős feltöltés kihagyva.");
+    cloudUploadStatus = "manual_mode";
+    cloudLastHttpCode = 0;
+    cloudResolvedIp = "Kézi mentés mód";
+    cloudUploadError = "";
+    cloudResponseBody = "Cloud upload skipped (Manual / Local save mode active).";
+    return;
+  }
+
+  // Ha nincs aktív WiFi kapcsolat (STA)
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.println("Nincs aktiv WiFi kapcsolat (STA), felhos mentes kihagyva.");
+    cloudUploadStatus = "no_wifi";
+    cloudLastHttpCode = 0;
+    cloudResolvedIp = "Nincs WiFi (STA)";
+    cloudUploadError = "Nincs aktív WiFi kapcsolat (Kliens nincs csatlakozva routerhez/hotspothoz).";
+    cloudResponseBody = "";
+    return;
+  }
+
+  String targetHost = "";
+  cloudResolvedIp = resolveHostFromUrl(SUPABASE_URL, targetHost);
+  Serial.printf("Supabase cél: %s (IP: %s)\n", targetHost.c_str(), cloudResolvedIp.c_str());
 
   if (uploadMode == 0 && WiFi.status() == WL_CONNECTED) {
     Serial.println("Feltöltés Supabase-be...");
@@ -7471,20 +7756,10 @@ void logDiagnostics(const char* tag)
 }
 
 // ESP-NOW Kezelés (Távirányítóhoz)
-bool isBroadcast(const uint8_t *mac) {
-  for (int i = 0; i < 6; i++) {
-    if (mac[i] != 0xFF) return false;
-  }
-  return true;
-}
-
-bool isAllZero(const uint8_t *mac) {
-  for (int i = 0; i < 6; i++) {
-    if (mac[i] != 0x00) return false;
-  }
-  return true;
-}
-
+// Nincs párosítás (pairing/handshake) - a távirányító broadcastban küld,
+// mi pedig unicastban nyugtázzuk az életjelét, hogy meg tudja találni a
+// rádiócsatornánkat. A peer csatornája mindig 0 (= aktuális csatorna),
+// így a LAN-ra csatlakozás miatti csatornaváltás nem hagy elavult peert.
 bool addOrUpdatePeer(const uint8_t *mac, uint8_t channel) {
   esp_now_peer_info_t peerInfo = {};
   memcpy(peerInfo.peer_addr, mac, 6);
@@ -7522,106 +7797,78 @@ bool addOrUpdatePeer(const uint8_t *mac, uint8_t channel) {
   }
 }
 
+// FIGYELEM: ez a callback a WiFi taszkban fut. Itt TILOS blokkolni
+// (delay, NVS írás, kijelző, hangjelzés) - amíg ez a függvény fut, a rádió
+// nem dolgozza fel a bejövő csomagokat. Ezért csak flaget állítunk, a
+// tényleges munkát a loop() végzi (handleRemoteCommand()).
 void onEspNowDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len) {
-  // 1. Ellenőrizzük a hosszúságot
-  if (len < 1) return;
+  if (len < 1 || recv_info == nullptr) return;
+  if (!espNowEnabled) return;
+
   char cmd = (char)incomingData[0];
+  // A 2. bájt a sorszám (duplikátumszűréshez). Régebbi, 1 bájtos
+  // csomagoknál 0, ekkor nincs szűrés.
+  uint8_t seq = (len >= 2) ? incomingData[1] : 0;
   const uint8_t *src_addr = recv_info->src_addr;
-  
-  // 1. & 3. & 16. & 20. & 21. Párosítási kérés ('B' = Bind Request) kezelése MINDIG, espNowEnabled állapot nélkül is!
-  if (cmd == 'B') {
-    Serial.printf("\n[ESP-NOW] PAIR REQUEST FROM %02X:%02X:%02X:%02X:%02X:%02X\n",
-                  src_addr[0], src_addr[1], src_addr[2], src_addr[3], src_addr[4], src_addr[5]);
-    
-    // Távirányító MAC címének mentése
-    memcpy(pairedRemoteMac, src_addr, 6);
-    hasPairedRemote = true;
-    prefs.putBytes("remMac", pairedRemoteMac, 6);
-    Serial.println("[ESP-NOW] PAIR SAVED");
 
-    // 2. Automatikus remote funkció engedélyezés és mentés
-    espNowEnabled = true;
-    prefs.putBool("espNowEn", true);
-
-    // Peer regisztrálása az aktuális Wi-Fi csatornával
-    uint8_t primaryCh = 0;
-    wifi_second_chan_t secCh;
-    esp_wifi_get_channel(&primaryCh, &secCh);
-    addOrUpdatePeer(src_addr, primaryCh);
-
-    // Válasz küldése a távirányítónak ('A' = Ack)
-    char ack = 'A';
-    esp_err_t sendErr = esp_now_send(src_addr, (uint8_t*)&ack, sizeof(ack));
-    if (sendErr == ESP_OK) {
-      Serial.println("[ESP-NOW] ACK SENT - PAIR ACK QUEUED OK");
-    } else {
-      Serial.printf("[ESP-NOW] PAIR ACK SEND ERROR: 0x%X\n", sendErr);
-    }
-    
-    lastRemoteSeenMs = millis();
-
-    // 16. Sikerjelzés: P-O-P a kijelzőn és "ti ta ti ti tá" hangjelzés
-    pairingSuccessFeedback();
-    return;
-  }
-  
-  // 1. & 24. Normál parancsok esetén ellenőrizzük az engedélyezést
-  if (!espNowEnabled) {
-    return;
-  }
-
-  // 24. Ha van párosított távirányító, idegen eszköztől jövő parancsot eldobunk
-  if (hasPairedRemote && memcmp(src_addr, pairedRemoteMac, 6) != 0) {
-    Serial.printf("[ESP-NOW] Parancs eldobva nem parositott eszkoztol: %02X:%02X:%02X:%02X:%02X:%02X\n",
-                  src_addr[0], src_addr[1], src_addr[2], src_addr[3], src_addr[4], src_addr[5]);
-    return;
-  }
-
-  // 25. Ellenőrző Handshake kérés ('V' -> 'v')
-  if (cmd == 'V') {
-    Serial.printf("[ESP-NOW] Handshake ellenorzes keres erkezett (%02X:%02X:%02X:%02X:%02X:%02X)\n",
-                  src_addr[0], src_addr[1], src_addr[2], src_addr[3], src_addr[4], src_addr[5]);
-    char vAck = 'v';
-    uint8_t primaryCh = 0;
-    wifi_second_chan_t secCh;
-    esp_wifi_get_channel(&primaryCh, &secCh);
-    addOrUpdatePeer(src_addr, primaryCh);
-    esp_now_send(src_addr, (uint8_t*)&vAck, sizeof(vAck));
-    lastRemoteSeenMs = millis();
-    return;
-  }
-
-  // 10. Életjel (Heartbeat 'H' -> válasz 'h')
+  // Életjel ('H' -> 'h'). Ez teszi lehetővé, hogy a távirányító megtalálja
+  // a rádiócsatornánkat, ezért mindig azonnal válaszolunk.
   if (cmd == 'H') {
     lastRemoteSeenMs = millis();
-    char hAck = 'h';
+    memcpy(lastRemoteMac, src_addr, 6);
+    hasSeenRemote = true;
+
+    // channel = 0 -> mindig az aktuális csatornán megy ki a válasz
     if (!esp_now_is_peer_exist(src_addr)) {
-      uint8_t primaryCh = 0;
-      wifi_second_chan_t secCh;
-      esp_wifi_get_channel(&primaryCh, &secCh);
-      addOrUpdatePeer(src_addr, primaryCh);
+      addOrUpdatePeer(src_addr, 0);
     }
+    char hAck = 'h';
     esp_now_send(src_addr, (uint8_t*)&hAck, sizeof(hAck));
     return;
   }
-  
-  // Offline / Alvásba ment a távirányító
+
+  // A távirányító alvásba ment
   if (cmd == 'O') {
     lastRemoteSeenMs = 0;
-    Serial.println("[ESP-NOW] Remote Offline (Sleep)");
+    lastRemoteBtn = 'O';
+    lastRemoteBtnMs = millis();
+    return;
+  }
+
+  if (cmd != 'S' && cmd != 'E' && cmd != 'P') return;
+
+  // Duplikátumszűrés: a távirányító ugyanazt a parancsot 3x küldi ki, és
+  // várólistázás esetén később még egyszer, ugyanazzal a seq-el. Enélkül a
+  // 'P' (szünet-toggle) többször billenne.
+  if (seq != 0 && isDuplicateRemoteSeq(seq)) {
+    lastRemoteSeenMs = millis();
+    memcpy(lastRemoteMac, src_addr, 6);
+    hasSeenRemote = true;
+    lastRemoteBtn = cmd;
+    lastRemoteBtnMs = millis();
     return;
   }
 
   lastRemoteSeenMs = millis();
+  memcpy(lastRemoteMac, src_addr, 6);
+  hasSeenRemote = true;
+  lastRemoteBtn = cmd;
+  lastRemoteBtnMs = millis();
+  pendingRemoteCmd = cmd;
+}
+
+// A távirányító parancsának tényleges végrehajtása - a loop()-ból hívva,
+// ahol a kijelző / hang / mérésindítás blokkolása már ártalmatlan.
+void handleRemoteCommand(char cmd) {
   Serial.printf("[ESP-NOW] Parancs: %c\n", cmd);
-  
+
   if (cmd == 'S') { // START
     if (!running) {
       showingStats = false;
       waitingForAck = false;
       startMeasurement();
     }
-  } 
+  }
   else if (cmd == 'E') { // STOP/END
     if (running) {
       stopMeasurement();
@@ -7661,12 +7908,11 @@ void setupEspNow() {
   esp_wifi_get_channel(&primaryCh, &secCh);
   Serial.printf("Current ESP-NOW channel: %d\n", primaryCh);
 
-  // Ha van betöltött párosított távirányító, regisztráljuk peerként
-  if (hasPairedRemote) {
-    addOrUpdatePeer(pairedRemoteMac, primaryCh);
-  }
-
-  Serial.println("ESP-NOW inicializalva (Broadcast & Peer fogadas kesz)");
+  // Nincs peer előregisztráció: a távirányítót az első életjelénél vesszük
+  // fel (channel = 0), így a LAN-ra csatlakozás miatti csatornaváltás sem
+  // hagy maga után elavult peer-bejegyzést.
+  Serial.printf("ESP-NOW inicializalva (parositas nelkul, remote %s)\n",
+                espNowEnabled ? "engedelyezve" : "letiltva");
 }
 
 // --------------------
@@ -7749,7 +7995,10 @@ void setup()
   autoBackToReadySec = prefs.getInt("backSec", 30);
   noisePauseMultiplier = prefs.getFloat("noiseMult", 0.0f);
   hasPhysicalButton = prefs.getBool("hasBtn", false);
-  espNowEnabled = prefs.getBool("espNowEn", false);
+  // Alapértelmezésben bekapcsolva: a párosítás megszűnésével semmi nem
+  // kapcsolná be automatikusan, így flashelés után azonnal működik a
+  // távirányító. Az admin felületen továbbra is kikapcsolható.
+  espNowEnabled = prefs.getBool("espNowEn", true);
   buzzerVolume = prefs.getInt("buzzVol", 100);
   windFilterEnabled = prefs.getBool("windFilt", true);
   autoStartStopEnabled = prefs.getBool("asstEn", false);
@@ -7776,19 +8025,11 @@ void setup()
   activePilotNumber = currentPilotNumber;
   activePilotName = currentPilotName;
   activeFlightRound = currentFlightRound;
-  if (prefs.getBytes("remMac", pairedRemoteMac, 6) == 6) {
-    if (!isBroadcast(pairedRemoteMac) && !isAllZero(pairedRemoteMac)) {
-      hasPairedRemote = true;
-      Serial.printf("[ESP-NOW] Parositott taviranyito betoltve: %02X:%02X:%02X:%02X:%02X:%02X\n",
-                    pairedRemoteMac[0], pairedRemoteMac[1], pairedRemoteMac[2],
-                    pairedRemoteMac[3], pairedRemoteMac[4], pairedRemoteMac[5]);
-    } else {
-      hasPairedRemote = false;
-      memset(pairedRemoteMac, 0xFF, 6);
-    }
-  } else {
-    hasPairedRemote = false;
-    memset(pairedRemoteMac, 0xFF, 6);
+  // A párosítás megszűnt, a régi mentett távirányító-MAC-ot töröljük az
+  // NVS-ből, hogy ne maradjon vissza felhasználatlan bejegyzés.
+  // (Ha a kulcs nem létezik, a remove() csak false-szal tér vissza.)
+  if (prefs.remove("remMac")) {
+    Serial.println("[ESP-NOW] Regi (mar nem hasznalt) parositott MAC torolve az NVS-bol.");
   }
   current_wifi_ssid = prefs.getString("wifi_ssid", "wifi2.4");
   current_wifi_pass = prefs.getString("wifi_pass", "lzx876HP4321");
@@ -7874,6 +8115,39 @@ void loop()
     if (!running) {
       Serial.printf("Loop: Buzzer teszt bep bep (Hangerő: %d%%)...\n", buzzerVolume);
       startBeep();
+    }
+  }
+
+  // Távirányító (ESP-NOW) állapotkövetés és parancsvégrehajtás.
+  // A vételi callback csak flaget állít, a blokkoló munka itt történik.
+  {
+    bool remoteLinkUp = espNowEnabled && (lastRemoteSeenMs > 0) &&
+                        (millis() - lastRemoteSeenMs < REMOTE_TIMEOUT_MS);
+    if (remoteLinkUp && !remoteLinkWasUp) {
+      remoteLinkWasUp = true;
+      remoteLinkFeedbackPending = true;
+      Serial.printf("[ESP-NOW] Taviranyito kapcsolodott: %02X:%02X:%02X:%02X:%02X:%02X\n",
+                    lastRemoteMac[0], lastRemoteMac[1], lastRemoteMac[2],
+                    lastRemoteMac[3], lastRemoteMac[4], lastRemoteMac[5]);
+    } else if (!remoteLinkUp && remoteLinkWasUp) {
+      remoteLinkWasUp = false;
+      Serial.println("[ESP-NOW] Taviranyito kapcsolat megszakadt.");
+    }
+  }
+
+  // A parancs mindig előbb fut le, mint a kapcsolódási visszajelzés, hogy a
+  // gombnyomást ne késleltesse a ~1 mp-es P-O-P animáció.
+  if (pendingRemoteCmd != 0) {
+    char cmd = pendingRemoteCmd;
+    pendingRemoteCmd = 0;
+    handleRemoteCommand(cmd);
+  }
+
+  if (remoteLinkFeedbackPending) {
+    remoteLinkFeedbackPending = false;
+    // P-O-P a kijelzőn + "ti ta ti ti tá": itt már szabad blokkolni.
+    if (!running) {
+      pairingSuccessFeedback();
     }
   }
   

@@ -24,6 +24,39 @@ supabase = init_connection()
 
 st.title("🔊 IMACnoise - Measurement Results")
 
+# Custom CSS for iPad / Tablet / Desktop responsiveness
+st.markdown("""
+<style>
+    @media (min-width: 768px) {
+        .stMetric {
+            background-color: rgba(255, 255, 255, 0.04);
+            padding: 14px 18px;
+            border-radius: 10px;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.2);
+        }
+        div[data-testid="stMetricValue"] {
+            font-size: 1.9rem !important;
+            font-weight: 700;
+        }
+        div[data-testid="stMetricLabel"] {
+            font-size: 0.95rem !important;
+            color: #aaa;
+        }
+        .main .block-container {
+            max-width: 95% !important;
+            padding-left: 2rem !important;
+            padding-right: 2rem !important;
+            padding-top: 2rem !important;
+        }
+    }
+    button[kind="primary"] {
+        padding: 0.6rem 1.2rem !important;
+        font-weight: bold !important;
+    }
+</style>
+""", unsafe_allow_html=True)
+
 # Adatok lekérése a Supabase-ből
 def fetch_data():
     try:
@@ -195,6 +228,24 @@ if menu == "View Measurements":
             return []
 
         curve_data = parse_curve_field(selected_row.get('curve', []))
+        rem_curve = parse_curve_field(selected_row.get('remaining_curve', []))
+        
+        # Ha régebbi mérésnél hiányozna a részletes görbe tömb, rekonstruáljuk a statisztikákból
+        if not curve_data or len(curve_data) == 0:
+            dur_ms = float(selected_row.get('duration_ms', 180000) or 180000)
+            score_val = float(selected_row.get('final_remaining', 10.0) if selected_row.get('final_remaining') is not None else 10.0)
+            avg_r = float(selected_row.get('avg_rms', 25000) or 25000)
+            max_r = float(selected_row.get('max_rms', avg_r * 1.3) or avg_r * 1.3)
+            pts_count = min(100, max(10, int(dur_ms / 1000)))
+            curve_data = []
+            rem_curve = []
+            for i in range(pts_count):
+                prog = i / max(1, pts_count - 1)
+                curve_data.append(int(avg_r))
+                rem_curve.append(round(max(0.0, 10.0 - (10.0 - score_val) * prog), 2))
+            if len(curve_data) > 5:
+                curve_data[pts_count // 2] = int(max_r)
+            selected_row['step'] = max(1, int((dur_ms / 100) / pts_count))
         
         if curve_data and len(curve_data) > 0:
             step_val = selected_row.get('step', 1) or 1
@@ -242,7 +293,6 @@ if menu == "View Measurements":
                 )
             
             # Visszaszámláló görbe (Narancssárga vonal - Jobb Y tengely)
-            rem_curve = parse_curve_field(selected_row.get('remaining_curve', []))
             if rem_curve and len(rem_curve) > 0:
                 fig.add_trace(
                     go.Scatter(
@@ -276,6 +326,13 @@ if menu == "View Measurements":
             # Ha be van kapcsolva a 2. repülés összehasonlítása (Flight B)
             if selected_compare_row:
                 curve_data_b = parse_curve_field(selected_compare_row.get('curve', []))
+                if not curve_data_b or len(curve_data_b) == 0:
+                    dur_ms_b = float(selected_compare_row.get('duration_ms', 180000) or 180000)
+                    avg_r_b = float(selected_compare_row.get('avg_rms', 25000) or 25000)
+                    pts_b = min(100, max(10, int(dur_ms_b / 1000)))
+                    curve_data_b = [int(avg_r_b)] * pts_b
+                    selected_compare_row['step'] = max(1, int((dur_ms_b / 100) / pts_b))
+
                 if curve_data_b and len(curve_data_b) > 0:
                     step_val_b = selected_compare_row.get('step', 1) or 1
                     sample_period_b = selected_compare_row.get('sample_period_ms', 100) * step_val_b
@@ -353,6 +410,7 @@ if menu == "View Measurements":
                 title=f"IMAC Flight Analysis - Pilot #{p_num} ({p_name})",
                 xaxis_title="Time (seconds)",
                 template="plotly_white",
+                height=500,
                 margin=dict(l=20, r=20, t=50, b=20),
                 hovermode="x unified",
                 legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
