@@ -7,18 +7,24 @@
 
 Preferences prefs;
 
-// Cél MAC cím (alapértelmezetten Broadcast, vagy párosítás után a konkrét műszer címe)
-uint8_t broadcastAddress[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-uint8_t targetAddress[6]   = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+// MAC címek (alapértelmezetten Broadcast, párosítás után a konkrét mérőműszer címe)
+uint8_t broadcastAddress[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+uint8_t targetAddress[6]    = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+uint8_t targetChannel = 1;
 bool isPaired = false;
+bool isVerified = false;
+
+// Biztonsági mentés re-pair esetén (Point 13)
+uint8_t backupTargetAddress[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+uint8_t backupTargetChannel = 1;
+bool backupIsPaired = false;
 
 // PIN kiosztás
 const int PIN_START = 9;  // Nyomógomb: Start (D9)
 const int PIN_PAUSE = 10; // Nyomógomb: Szünet (D10)
 const int PIN_STOP  = 21; // Nyomógomb: Stop  (D21)
 
-// Állapotváltozók
-bool isPaused = false;
+// Gomb állapotok és időzítők
 bool lastStartState = HIGH;
 bool lastPauseState = HIGH;
 bool lastStopState  = HIGH;
@@ -26,14 +32,57 @@ unsigned long lastPauseCmdMs = 0;
 const unsigned long debounceDelay = 50;
 const unsigned long pauseCooldown = 500;
 
+// Hosszú gombnyomás időzítők
+unsigned long sleepButtonsPressTime = 0;  // START + STOP
+unsigned long pairButtonsPressTime  = 0;  // PAUSE + STOP
+const unsigned long HOLD_TIME_SLEEP   = 3000;  // 3 másodperc -> Mély alvás (Deep Sleep)
+const unsigned long HOLD_TIME_PAIR    = 3000;  // 3 másodperc -> Párosítás indítása (Pair / Re-Pair)
+const unsigned long HOLD_TIME_FORGET  = 8000;  // 8 másodperc -> Párosítás törlése (Forget pairing)
+bool pairTriggered = false;
+bool forgetTriggered = false;
+
 // Életjel (Heartbeat) beállítások
 unsigned long lastHeartbeatMs = 0;
-const unsigned long heartbeatInterval = 3000; // 3 másodpercenként életjel küldése
+unsigned long lastHeartbeatAckMs = 0;
+const unsigned long heartbeatInterval = 3000;      // 3 másodpercenként életjel
+const unsigned long HEARTBEAT_TIMEOUT_MS = 9000;   // 9 másodperc válasz nélkül -> csatorna újrakeresés
 
-// Hosszú gombnyomás időzítők
-unsigned long sleepButtonsTime = 0;   // START + STOP
-unsigned long pairButtonsTime = 0;    // PAUSE + STOP
-const unsigned long holdTime = 3000;  // 3 másodperc
+// ESP-NOW küldési diagnosztika (Point 11)
+bool lastSendSuccess = false;
+unsigned long lastSuccessfulSendMs = 0;
+int consecutiveSendFailures = 0;
+const int MAX_FAILURES_BEFORE_REACQ = 4; // 4 sikertelen küldés után csatorna újrakeresés
+
+// Párosítási állapotgép (Pairing State Machine - Points 4, 5, 6)
+bool pairingActive = false;
+bool waitingForVerification = false;
+uint8_t pairingChannel = 1;
+unsigned long pairingStartMs = 0;
+unsigned long pairingChannelStartMs = 0;
+unsigned long lastPairingPacketMs = 0;
+int pairingPacketsSentOnChannel = 0;
+const unsigned long PAIRING_TOTAL_TIMEOUT_MS = 8000; // max 8 mp teljes párosítási idő
+const unsigned long PAIRING_CHANNEL_DWELL_MS = 180;  // 180 ms csatornánként (Point 3)
+const unsigned long PAIRING_PACKET_INTERVAL_MS = 40; // 40 ms csomagküldési időköz (Point 3)
+const int PAIRING_PACKETS_PER_CHANNEL = 3;
+
+// Handshake megerősítés és ideiglenes tárolás (Point 4)
+uint8_t tempTargetAddress[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+uint8_t tempTargetChannel = 1;
+unsigned long handshakeStartMs = 0;
+const unsigned long HANDSHAKE_TIMEOUT_MS = 2000;
+
+// Csatorna újrakeresési állapotgép (Channel Reacquisition - Point 9)
+bool reacqActive = false;
+uint8_t reacqChannel = 1;
+unsigned long reacqStartMs = 0;
+unsigned long reacqChannelStartMs = 0;
+unsigned long lastReacqPacketMs = 0;
+int reacqPacketsSent = 0;
+const unsigned long REACQ_TOTAL_TIMEOUT_MS = 6000;   // max 6 mp keresési idő
+const unsigned long REACQ_CHANNEL_DWELL_MS = 150;    // 150 ms csatornánként (Point 3)
+const unsigned long REACQ_PACKET_INTERVAL_MS = 40;   // 40 ms csomagküldési időköz (Point 3)
+const int REACQ_PACKETS_PER_CHANNEL = 2;
 
 bool isBroadcast(const uint8_t *mac) {
   for (int i = 0; i < 6; i++) {
@@ -42,40 +91,241 @@ bool isBroadcast(const uint8_t *mac) {
   return true;
 }
 
-void addPeer(const uint8_t *mac) {
-  if (esp_now_is_peer_exist(mac)) {
-    esp_now_del_peer(mac);
+bool isAllZero(const uint8_t *mac) {
+  for (int i = 0; i < 6; i++) {
+    if (mac[i] != 0x00) return false;
   }
-  esp_now_peer_info_t peerInfo = {};
-  memcpy(peerInfo.peer_addr, mac, 6);
-  peerInfo.channel = 0;
-  peerInfo.encrypt = false;
-  esp_now_add_peer(&peerInfo);
+  return true;
 }
 
-void sendEspNowCommand(char cmd, const uint8_t *dest = nullptr) {
+void printCurrentChannel(const char *tag) {
+  uint8_t primary;
+  wifi_second_chan_t secondary;
+  esp_wifi_get_channel(&primary, &secondary);
+  Serial.printf("[%s] Current ESP-NOW channel: %d\n", tag, primary);
+}
+
+// 20. Peer hozzáadás és eredményének ellenőrzése
+bool addPeer(const uint8_t *mac, uint8_t channel = 0) {
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, mac, 6);
+  peerInfo.channel = channel;
+  peerInfo.encrypt = false;
+
+  if (esp_now_is_peer_exist(mac)) {
+    esp_err_t err = esp_now_mod_peer(&peerInfo);
+    if (err == ESP_OK) {
+      Serial.printf("[ESP-NOW] Peer modositva (%02X:%02X:%02X:%02X:%02X:%02X, Ch: %d): OK\n",
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], channel);
+      return true;
+    } else {
+      Serial.printf("[ESP-NOW] Peer modositasa sikertelen: err=%d (0x%X). Torles es ujboli hozzaadas...\n", err, err);
+      esp_now_del_peer(mac);
+    }
+  }
+
+  esp_err_t err = esp_now_add_peer(&peerInfo);
+  if (err == ESP_OK) {
+    Serial.printf("[ESP-NOW] Peer hozzaadva (%02X:%02X:%02X:%02X:%02X:%02X, Ch: %d): OK (ESP_OK)\n",
+                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], channel);
+    return true;
+  } else {
+    const char *errStr = "ISMERETLEN HIBA";
+    if (err == ESP_ERR_ESPNOW_NOT_INIT) errStr = "ESP_ERR_ESPNOW_NOT_INIT";
+    else if (err == ESP_ERR_ESPNOW_ARG) errStr = "ESP_ERR_ESPNOW_ARG";
+    else if (err == ESP_ERR_ESPNOW_FULL) errStr = "ESP_ERR_ESPNOW_FULL";
+    else if (err == ESP_ERR_ESPNOW_NO_MEM) errStr = "ESP_ERR_ESPNOW_NO_MEM";
+    else if (err == ESP_ERR_ESPNOW_EXIST) errStr = "ESP_ERR_ESPNOW_EXIST";
+    Serial.printf("[ESP-NOW] Peer hozzaadas HIBA (%02X:%02X:%02X:%02X:%02X:%02X, Ch: %d): %s (0x%X)\n",
+                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], channel, errStr, err);
+    return false;
+  }
+}
+
+esp_err_t sendEspNowCommand(char cmd, const uint8_t *dest = nullptr) {
   const uint8_t *addr = dest ? dest : (isPaired ? targetAddress : broadcastAddress);
   esp_err_t result = esp_now_send(addr, (uint8_t *) &cmd, sizeof(cmd));
   if (result == ESP_OK) {
-    Serial.printf("Parancs elküldve: %c (Cél: %02X:%02X:%02X:%02X:%02X:%02X)\n", 
+    Serial.printf("Parancs kikuldve: %c (Cel: %02X:%02X:%02X:%02X:%02X:%02X)\n", 
                   cmd, addr[0], addr[1], addr[2], addr[3], addr[4], addr[5]);
   } else {
-    Serial.printf("Hiba a küldés során: %c\n", cmd);
+    Serial.printf("Hiba a kuldes soran: %c (err=0x%X)\n", cmd, result);
+  }
+  return result;
+}
+
+void restoreBackupPairing() {
+  if (backupIsPaired) {
+    memcpy(targetAddress, backupTargetAddress, 6);
+    targetChannel = backupTargetChannel;
+    isPaired = true;
+    isVerified = true;
+    esp_wifi_set_channel(targetChannel, WIFI_SECOND_CHAN_NONE);
+    addPeer(targetAddress, targetChannel);
+    Serial.printf("[PAIRING] Korábbi párosítás visszaállítva (MAC: %02X:%02X:%02X:%02X:%02X:%02X, Ch: %d)\n",
+                  targetAddress[0], targetAddress[1], targetAddress[2],
+                  targetAddress[3], targetAddress[4], targetAddress[5], targetChannel);
+  } else {
+    isPaired = false;
+    isVerified = false;
+    targetChannel = 1;
+    memset(targetAddress, 0xFF, 6);
+    esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+    addPeer(broadcastAddress, 0);
+    Serial.println("[PAIRING] Új párosítás sikertelen. Visszaállás alapértelmezett Broadcast módba.");
   }
 }
 
+// 4. & 5. & 13. & 15. Párosítás indítása
 void startPairing() {
-  Serial.println("\n>>> PÁROSÍTÁS INDÍTÁSA (PAUSE + STOP) <<<");
-  Serial.println("Párosítás-kérő csomag (Bind Request) kiküldése...");
-  
+  if (pairingActive) return;
+  Serial.println("\n==========================================");
+  Serial.println(">>> PÁROSÍTÁS INDÍTÁSA (PAUSE + STOP) <<<");
+  Serial.println("Csatornák pásztázása (1..13) Bind Request ('B') küldésével...");
+  Serial.println("==========================================");
+
+  // 13. Régi mentése másolatként (ha az új sikertelen, megmarad)
+  memcpy(backupTargetAddress, targetAddress, 6);
+  backupTargetChannel = targetChannel;
+  backupIsPaired = isPaired;
+
+  pairingActive = true;
+  waitingForVerification = false;
+  reacqActive = false;
+  pairingChannel = 1;
+  pairingStartMs = millis();
+  pairingChannelStartMs = millis();
+  lastPairingPacketMs = 0;
+  pairingPacketsSentOnChannel = 0;
+  isVerified = false;
+
   // Broadcast peer biztosítása
-  addPeer(broadcastAddress);
-  
-  // 3-szor kiküldjük a Bind Request-et ('B')
-  for (int i = 0; i < 3; i++) {
-    sendEspNowCommand('B', broadcastAddress);
-    delay(100);
+  addPeer(broadcastAddress, 0);
+
+  // Rádió 1-es csatornára állítása
+  esp_wifi_set_channel(pairingChannel, WIFI_SECOND_CHAN_NONE);
+  Serial.printf("[PAIRING] Csatorna: %d\n", pairingChannel);
+}
+
+// 4. & 5. Nem-blokkoló párosítási állapotgép a loop()-ban
+void handlePairingStateMachine() {
+  if (!pairingActive) return;
+
+  // Handshake megerősítésre várakozás időtúllépése (Point 4)
+  if (waitingForVerification) {
+    if (millis() - handshakeStartMs >= HANDSHAKE_TIMEOUT_MS) {
+      Serial.println("\n[PAIRING] HANDSHAKE IDŐTÚLLÉPÉS: 'v' megerősítés nem érkezett meg!");
+      waitingForVerification = false;
+      pairingActive = false;
+      restoreBackupPairing();
+    }
+    return;
   }
+
+  // Teljes időtúllépés a pásztázási fázisban
+  if (millis() - pairingStartMs >= PAIRING_TOTAL_TIMEOUT_MS) {
+    Serial.println("\n[PAIRING] IDŐTÚLLÉPÉS: Nem érkezett válasz a mérőműszertől!");
+    pairingActive = false;
+    restoreBackupPairing();
+    return;
+  }
+
+  // 3 'B' csomag küldése 40 ms időközönként az adott csatornán (Point 3)
+  if (pairingPacketsSentOnChannel < PAIRING_PACKETS_PER_CHANNEL) {
+    if (pairingPacketsSentOnChannel == 0 || millis() - lastPairingPacketMs >= PAIRING_PACKET_INTERVAL_MS) {
+      sendEspNowCommand('B', broadcastAddress);
+      lastPairingPacketMs = millis();
+      pairingPacketsSentOnChannel++;
+    }
+  }
+
+  // Csatorna léptetés (180 ms csatornánként - Point 3)
+  if (millis() - pairingChannelStartMs >= PAIRING_CHANNEL_DWELL_MS) {
+    pairingChannel++;
+    if (pairingChannel > 13) {
+      pairingChannel = 1;
+    }
+    esp_wifi_set_channel(pairingChannel, WIFI_SECOND_CHAN_NONE);
+    pairingChannelStartMs = millis();
+    pairingPacketsSentOnChannel = 0;
+    Serial.printf("[PAIRING] Csatorna pásztázás -> Ch %d\n", pairingChannel);
+  }
+}
+
+// 9. Csatorna újrakeresési folyamat indítása
+void startChannelReacquisition() {
+  if (!isPaired || pairingActive || reacqActive) return;
+  Serial.println("\n[REACQ] Kommunikációs hiba, mérő keresése az 1..13 csatornákon...");
+  reacqActive = true;
+  reacqChannel = 1;
+  reacqStartMs = millis();
+  reacqChannelStartMs = millis();
+  lastReacqPacketMs = 0;
+  reacqPacketsSent = 0;
+
+  esp_wifi_set_channel(reacqChannel, WIFI_SECOND_CHAN_NONE);
+  addPeer(targetAddress, reacqChannel);
+}
+
+// 9. Csatorna újrakeresési állapotgép
+void handleReacquisitionStateMachine() {
+  if (!reacqActive) return;
+
+  if (millis() - reacqStartMs >= REACQ_TOTAL_TIMEOUT_MS) {
+    Serial.println("[REACQ] Csatornakeresés időtúllépés. Visszaállás a mentett csatornára.");
+    reacqActive = false;
+    esp_wifi_set_channel(targetChannel, WIFI_SECOND_CHAN_NONE);
+    addPeer(targetAddress, targetChannel);
+    lastHeartbeatAckMs = millis();
+    consecutiveSendFailures = 0;
+    return;
+  }
+
+  // 'H' csomagok küldése 40 ms időközönként (Point 3)
+  if (reacqPacketsSent < REACQ_PACKETS_PER_CHANNEL) {
+    if (reacqPacketsSent == 0 || millis() - lastReacqPacketMs >= REACQ_PACKET_INTERVAL_MS) {
+      sendEspNowCommand('H', targetAddress);
+      lastReacqPacketMs = millis();
+      reacqPacketsSent++;
+    }
+  }
+
+  // Csatorna léptetés (150 ms csatornánként - Point 3)
+  if (millis() - reacqChannelStartMs >= REACQ_CHANNEL_DWELL_MS) {
+    reacqChannel++;
+    if (reacqChannel > 13) {
+      reacqChannel = 1;
+    }
+    esp_wifi_set_channel(reacqChannel, WIFI_SECOND_CHAN_NONE);
+    addPeer(targetAddress, reacqChannel);
+    reacqChannelStartMs = millis();
+    reacqPacketsSent = 0;
+  }
+}
+
+// 23. Párosítás elfelejtése (Point 1)
+void forgetPairing() {
+  pairingActive = false;
+  reacqActive = false;
+  pairTriggered = false;
+  forgetTriggered = true;
+  isVerified = false;
+
+  backupIsPaired = false;
+  memset(backupTargetAddress, 0xFF, 6);
+  backupTargetChannel = 1;
+
+  Serial.println("\n==========================================");
+  Serial.println(">>> PÁROSÍTÁS TÖRLÉSE (FORGET PAIRING) <<<");
+  Serial.println("==========================================");
+  prefs.remove("targetMac");
+  prefs.remove("targetCh");
+  isPaired = false;
+  targetChannel = 1;
+  memset(targetAddress, 0xFF, 6);
+  esp_wifi_set_channel(1, WIFI_SECOND_CHAN_NONE);
+  addPeer(broadcastAddress, 0);
+  Serial.println("Párosítás törölve. A távirányító ismét Unpaired / Broadcast módban van.");
 }
 
 void goToSleep() {
@@ -99,18 +349,37 @@ void goToSleep() {
   esp_deep_sleep_start();
 }
 
-// ESP-NOW küldés eredménye
+// 11. ESP-NOW küldési visszajelzés callback diagnosztikához
 #if defined(ESP_IDF_VERSION) && (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0))
 void OnDataSent(const wifi_tx_info_t *info, esp_now_send_status_t status) {
-  // Opcionális küldési diagnosztika
-}
+  const uint8_t *dest = info ? info->des_addr : nullptr;
 #else
 void OnDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
-  // Opcionális küldési diagnosztika
-}
+  const uint8_t *dest = mac_addr;
 #endif
+  if (status == ESP_NOW_SEND_SUCCESS) {
+    lastSendSuccess = true;
+    lastSuccessfulSendMs = millis();
+    consecutiveSendFailures = 0;
+    if (dest) {
+      Serial.printf("[ESP-NOW] SEND OK -> %02X:%02X:%02X:%02X:%02X:%02X\n",
+                    dest[0], dest[1], dest[2], dest[3], dest[4], dest[5]);
+    } else {
+      Serial.println("[ESP-NOW] SEND OK");
+    }
+  } else {
+    lastSendSuccess = false;
+    consecutiveSendFailures++;
+    if (dest) {
+      Serial.printf("[ESP-NOW] SEND FAIL -> %02X:%02X:%02X:%02X:%02X:%02X (Hibak: %d)\n",
+                    dest[0], dest[1], dest[2], dest[3], dest[4], dest[5], consecutiveSendFailures);
+    } else {
+      Serial.printf("[ESP-NOW] SEND FAIL (Hibak: %d)\n", consecutiveSendFailures);
+    }
+  }
+}
 
-// ESP-NOW fogadás callback (Párosítási válasz 'A' fogadásához)
+// 12. ESP-NOW fogadás callback (Párosítási válasz 'A', Heartbeat 'h', Handshake 'v')
 #if defined(ESP_IDF_VERSION) && (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0))
 void OnDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *data, int len) {
   if (len < 1) return;
@@ -122,112 +391,144 @@ void OnDataRecv(const uint8_t *mac_addr, const uint8_t *data, int len) {
 #endif
 
   char resp = (char)data[0];
-  if (resp == 'A') { // 'A' = Pairing Acknowledge (Mérőműszer válasza)
-    Serial.printf("\n🎉 SIKERES PÁROSÍTÁS! Cél műszer MAC: %02X:%02X:%02X:%02X:%02X:%02X\n",
-                  src_addr[0], src_addr[1], src_addr[2], src_addr[3], src_addr[4], src_addr[5]);
-    memcpy(targetAddress, src_addr, 6);
-    isPaired = true;
-    
-    // NVS memóriába mentés
-    prefs.putBytes("targetMac", targetAddress, 6);
-    
-    // Peer beállítása a konkrét MAC-re
-    addPeer(targetAddress);
-  }
-}
 
-void setup() {
-  Serial.begin(115200);
-  
-  // Ébredési ok ellenőrzése
-  esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
-  if (wakeup_reason == ESP_SLEEP_WAKEUP_GPIO || wakeup_reason == ESP_SLEEP_WAKEUP_EXT1 || wakeup_reason == ESP_SLEEP_WAKEUP_EXT0) {
-    Serial.println("Ébredés gombnyomásra!");
-  }
-
-  pinMode(PIN_START, INPUT_PULLUP);
-  pinMode(PIN_PAUSE, INPUT_PULLUP);
-  pinMode(PIN_STOP,  INPUT_PULLUP);
-
-  // Ha gombnyomásra ébredtünk, várjuk meg amíg elengedik
-  if (wakeup_reason == ESP_SLEEP_WAKEUP_GPIO || wakeup_reason == ESP_SLEEP_WAKEUP_EXT1 || wakeup_reason == ESP_SLEEP_WAKEUP_EXT0) {
-    while(digitalRead(PIN_START) == LOW || digitalRead(PIN_PAUSE) == LOW || digitalRead(PIN_STOP) == LOW) {
-      delay(10);
+  // 12. Párosítási nyugta ('A') fogadása CSAK aktív pairing scan esetén! (Point 4)
+  if (resp == 'A') {
+    if (!pairingActive || waitingForVerification) {
+      Serial.println("[ESP-NOW] 'A' nyugta erkezett, de nincs aktiv parositasi kereses (figyelmen kivul hagyva).");
+      return;
     }
-    Serial.println("Gomb elengedve, indulás...");
-  }
+    
+    // 1. Állítsuk le a pairing scan-t és váltsunk handshake várakozásra
+    waitingForVerification = true;
+    handshakeStartMs = millis();
 
-  // NVS konfiguráció betöltése
-  prefs.begin("rc_cfg", false);
-  if (prefs.getBytes("targetMac", targetAddress, 6) == 6 && !isBroadcast(targetAddress)) {
-    isPaired = true;
-    Serial.printf("Párosított célműszer betöltve: %02X:%02X:%02X:%02X:%02X:%02X\n",
-                  targetAddress[0], targetAddress[1], targetAddress[2], targetAddress[3], targetAddress[4], targetAddress[5]);
-  } else {
-    isPaired = false;
-    Serial.println("Nincs párosított célműszer (Broadcast módban fut).");
-  }
+    // 2. Kérdezzük le a rádió tényleges aktuális csatornáját (Point 2)
+    uint8_t foundChannel = 0;
+    wifi_second_chan_t secondary;
+    esp_wifi_get_channel(&foundChannel, &secondary);
+    
+    // Ideiglenes változókba mentés a véglegesítés előtt (Point 4)
+    memcpy(tempTargetAddress, src_addr, 6);
+    tempTargetChannel = foundChannel;
 
-  // WiFi indítása Station módban az ESP-NOW-hoz
-  WiFi.mode(WIFI_STA);
-  WiFi.disconnect();
+    Serial.printf("\n[PAIRING] 'A' nyugta erkezett! Cel MAC: %02X:%02X:%02X:%02X:%02X:%02X | Csatorna: %d\n",
+                  tempTargetAddress[0], tempTargetAddress[1], tempTargetAddress[2],
+                  tempTargetAddress[3], tempTargetAddress[4], tempTargetAddress[5], tempTargetChannel);
 
-  // ESP-NOW inicializálása
-  if (esp_now_init() != ESP_OK) {
-    Serial.println("Error initializing ESP-NOW");
+    // 3. Rádió beállítása erre a csatornára
+    esp_wifi_set_channel(tempTargetChannel, WIFI_SECOND_CHAN_NONE);
+
+    // 4. Peer hozzáadása az ideiglenes adatokkal
+    addPeer(tempTargetAddress, tempTargetChannel);
+
+    // 5. Ellenőrző Handshake küldése ('V')
+    Serial.println("[ESP-NOW] Handshake megerosites kuldese ('V')...");
+    sendEspNowCommand('V', tempTargetAddress);
     return;
   }
 
-  // Callbackek regisztrálása
-  esp_now_register_send_cb(OnDataSent);
-  esp_now_register_recv_cb(OnDataRecv);
+  // 25. Handshake megerősítés válasza a mérőtől ('v') (Point 4)
+  if (resp == 'v') {
+    if (waitingForVerification && memcmp(src_addr, tempTargetAddress, 6) == 0) {
+      waitingForVerification = false;
+      pairingActive = false;
 
-  // Peerek hozzáadása
-  addPeer(broadcastAddress);
-  if (isPaired) {
-    addPeer(targetAddress);
+      memcpy(targetAddress, tempTargetAddress, 6);
+      targetChannel = tempTargetChannel;
+      isPaired = true;
+      isVerified = true;
+
+      // Mentés NVS memóriába csak sikeres V -> v után (Point 4)
+      prefs.putBytes("targetMac", targetAddress, 6);
+      prefs.putUChar("targetCh", targetChannel);
+
+      Serial.println("\n=======================================================");
+      Serial.println(">>> PAIRING VERIFIED <<<");
+      Serial.println(">>> PAIRING SAVED <<<");
+      Serial.printf("🎉 SIKERES PÁROSÍTÁS! Cél műszer MAC: %02X:%02X:%02X:%02X:%02X:%02X | Csatorna: %d\n",
+                    targetAddress[0], targetAddress[1], targetAddress[2],
+                    targetAddress[3], targetAddress[4], targetAddress[5], targetChannel);
+      Serial.println("=======================================================\n");
+
+      lastHeartbeatMs = millis();
+      lastHeartbeatAckMs = millis();
+      consecutiveSendFailures = 0;
+    }
+    return;
   }
-  
-  Serial.println("Távirányító kész.");
+
+  // 10. Heartbeat nyugta a mérőtől ('h') (Point 2)
+  if (resp == 'h') {
+    if (reacqActive) {
+      uint8_t newCh = 0;
+      wifi_second_chan_t secondary;
+      esp_wifi_get_channel(&newCh, &secondary);
+      reacqActive = false;
+      targetChannel = newCh;
+      prefs.putUChar("targetCh", targetChannel);
+      esp_wifi_set_channel(targetChannel, WIFI_SECOND_CHAN_NONE);
+      addPeer(targetAddress, targetChannel);
+      Serial.printf("🎉 [REACQ] Muszer megtalalva az uj csatornan: %d!\n", targetChannel);
+    }
+    lastHeartbeatAckMs = millis();
+    consecutiveSendFailures = 0;
+    return;
+  }
 }
 
-void loop() {
-  // --- ÉLETJEL (HEARTBEAT) KÜLDÉSE ---
-  if (millis() - lastHeartbeatMs >= heartbeatInterval) {
-    lastHeartbeatMs = millis();
-    sendEspNowCommand('H'); // H = Heartbeat
-  }
-
+// 14. Gombok kezelése és prioritások
+void handleButtons() {
   bool currentStart = digitalRead(PIN_START);
   bool currentPause = digitalRead(PIN_PAUSE);
   bool currentStop  = digitalRead(PIN_STOP);
 
   // --- KIKAPCSOLÁS LOGIKA: START + STOP 3 másodpercig ---
-  if (currentStart == LOW && currentStop == LOW) {
-    if (sleepButtonsTime == 0) {
-      sleepButtonsTime = millis();
-    } else if (millis() - sleepButtonsTime > holdTime) {
+  if (currentStart == LOW && currentStop == LOW && currentPause == HIGH) {
+    if (sleepButtonsPressTime == 0) {
+      sleepButtonsPressTime = millis();
+    } else if (millis() - sleepButtonsPressTime >= HOLD_TIME_SLEEP) {
       goToSleep();
+      sleepButtonsPressTime = 0;
     }
+    return;
   } else {
-    sleepButtonsTime = 0;
+    sleepButtonsPressTime = 0;
   }
 
-  // --- PÁROSÍTÁS LOGIKA: PAUSE + STOP 3 másodpercig ---
+  // --- PÁROSÍTÁS ÉS TÖRLÉS LOGIKA: PAUSE + STOP ---
   if (currentPause == LOW && currentStop == LOW && currentStart == HIGH) {
-    if (pairButtonsTime == 0) {
-      pairButtonsTime = millis();
-    } else if (millis() - pairButtonsTime > holdTime) {
-      startPairing();
-      pairButtonsTime = 0;
-      delay(500); // Gomb prell/ismétlés gátló
+    if (pairButtonsPressTime == 0) {
+      pairButtonsPressTime = millis();
+      pairTriggered = false;
+      forgetTriggered = false;
+    } else {
+      unsigned long heldMs = millis() - pairButtonsPressTime;
+      if (heldMs >= HOLD_TIME_FORGET && !forgetTriggered) {
+        forgetPairing();
+        forgetTriggered = true;
+      } else if (heldMs >= HOLD_TIME_PAIR && !pairTriggered && !forgetTriggered) {
+        startPairing();
+        pairTriggered = true;
+      }
     }
+    return;
   } else {
-    pairButtonsTime = 0;
+    pairButtonsPressTime = 0;
+    pairTriggered = false;
+    forgetTriggered = false;
+  }
+
+  // 6. Ha aktív párosítás vagy csatornaújrakeresés fut, ne generáljunk normál parancsokat
+  if (pairingActive || reacqActive) {
+    lastStartState = currentStart;
+    lastPauseState = currentPause;
+    lastStopState  = currentStop;
+    return;
   }
 
   // --- START GOMB ---
-  if (currentStart == LOW && lastStartState == HIGH && currentStop == HIGH) {
+  if (currentStart == LOW && lastStartState == HIGH && currentStop == HIGH && currentPause == HIGH) {
     delay(debounceDelay);
     if (digitalRead(PIN_START) == LOW) {
       Serial.println("INDÍTÁS...");
@@ -247,7 +548,7 @@ void loop() {
   lastStopState = currentStop;
 
   // --- SZÜNET GOMB ---
-  if (currentPause == LOW && lastPauseState == HIGH && currentStop == HIGH) {
+  if (currentPause == LOW && lastPauseState == HIGH && currentStop == HIGH && currentStart == HIGH) {
     if (millis() - lastPauseCmdMs > pauseCooldown) {
       lastPauseCmdMs = millis();
       delay(debounceDelay);
@@ -258,4 +559,101 @@ void loop() {
     }
   }
   lastPauseState = currentPause;
+}
+
+void setup() {
+  Serial.begin(115200);
+  delay(100);
+
+  // Ébredési ok ellenőrzése
+  esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
+  if (wakeup_reason == ESP_SLEEP_WAKEUP_GPIO || wakeup_reason == ESP_SLEEP_WAKEUP_EXT1 || wakeup_reason == ESP_SLEEP_WAKEUP_EXT0) {
+    Serial.println("Ébredés gombnyomásra!");
+  }
+
+  pinMode(PIN_START, INPUT_PULLUP);
+  pinMode(PIN_PAUSE, INPUT_PULLUP);
+  pinMode(PIN_STOP,  INPUT_PULLUP);
+
+  // Ha gombnyomásra ébredtünk, várjuk meg amíg elengedik
+  if (wakeup_reason == ESP_SLEEP_WAKEUP_GPIO || wakeup_reason == ESP_SLEEP_WAKEUP_EXT1 || wakeup_reason == ESP_SLEEP_WAKEUP_EXT0) {
+    while(digitalRead(PIN_START) == LOW || digitalRead(PIN_PAUSE) == LOW || digitalRead(PIN_STOP) == LOW) {
+      delay(10);
+    }
+    Serial.println("Gomb elengedve, indulás...");
+  }
+
+  // 22. NVS konfiguráció betöltése és validáció
+  prefs.begin("rc_cfg", false);
+  uint8_t loadedMac[6];
+  uint8_t loadedCh = prefs.getUChar("targetCh", 1);
+  if (prefs.getBytes("targetMac", loadedMac, 6) == 6 && 
+      !isBroadcast(loadedMac) && !isAllZero(loadedMac) && 
+      loadedCh >= 1 && loadedCh <= 13) {
+    memcpy(targetAddress, loadedMac, 6);
+    targetChannel = loadedCh;
+    isPaired = true;
+    Serial.printf("Párosított célműszer betöltve: %02X:%02X:%02X:%02X:%02X:%02X (Csatorna: %d)\n",
+                  targetAddress[0], targetAddress[1], targetAddress[2], 
+                  targetAddress[3], targetAddress[4], targetAddress[5], targetChannel);
+  } else {
+    isPaired = false;
+    targetChannel = 1;
+    memset(targetAddress, 0xFF, 6);
+    Serial.println("Nincs érvényes párosított célműszer (Broadcast / Unpaired módban indul).");
+  }
+
+  // WiFi indítása Station módban az ESP-NOW-hoz
+  WiFi.mode(WIFI_STA);
+  WiFi.disconnect();
+
+  // Rádiócsatorna beállítása a mentett csatornára
+  esp_wifi_set_channel(targetChannel, WIFI_SECOND_CHAN_NONE);
+
+  // ESP-NOW inicializálása
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("Hiba az ESP-NOW inicializálása során!");
+    return;
+  }
+
+  // Callbackek regisztrálása
+  esp_now_register_send_cb(OnDataSent);
+  esp_now_register_recv_cb(OnDataRecv);
+
+  // Peerek hozzáadása
+  addPeer(broadcastAddress, 0);
+  if (isPaired) {
+    addPeer(targetAddress, targetChannel);
+  }
+
+  // 17. Csatorna logolása
+  printCurrentChannel("Setup");
+  Serial.println("Távirányító készenlétben.");
+}
+
+void loop() {
+  // 1. Párosítási állapotgép futtatása
+  handlePairingStateMachine();
+
+  // 2. Csatorna újrakeresési állapotgép futtatása
+  handleReacquisitionStateMachine();
+
+  // 3. Életjel küldése (csak ha nincs aktív pairing vagy reacq - Point 6)
+  if (!pairingActive && !reacqActive) {
+    if (millis() - lastHeartbeatMs >= heartbeatInterval) {
+      lastHeartbeatMs = millis();
+      sendEspNowCommand('H'); // H = Heartbeat
+    }
+
+    // 4. Automatikus csatornakeresés triggerelése, ha megszakad a kapcsolat (Point 9)
+    if (isPaired) {
+      if (consecutiveSendFailures >= MAX_FAILURES_BEFORE_REACQ || 
+          (lastHeartbeatAckMs > 0 && millis() - lastHeartbeatAckMs > HEARTBEAT_TIMEOUT_MS)) {
+        startChannelReacquisition();
+      }
+    }
+  }
+
+  // 5. Gombok kezelése
+  handleButtons();
 }

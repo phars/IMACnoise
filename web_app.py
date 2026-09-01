@@ -143,13 +143,13 @@ if menu == "View Measurements":
             p_round_b = selected_compare_row.get('flight_round', 'Known 1')
             st.warning(f"🧑‍✈️ **Flight B (Reference): Pilot #{p_num_b}: {p_name_b}** | ✈️ Category: **{p_round_b}**")
         
-        col1, col2, col3 = st.columns(3)
+        col1, col2, col3, col4 = st.columns(4)
         with col1:
             created_at = selected_row.get('created_at', '')
             st.metric("Date", created_at[:19].replace('T', ' ') if created_at else 'N/A')
             raw_max_rms = selected_row.get('max_rms', 0)
             import math
-            max_db = max(30.0, 120.0 + 20.0 * math.log10(max(1.0, float(raw_max_rms)) / 32767.0)) if raw_max_rms else 0
+            max_db = max(30.0, 120.0 + 20.0 * math.log10(max(1.0, float(raw_max_rms)) / 8388608.0)) if raw_max_rms else 0
             st.metric("Peak Sound Pressure", f"{max_db:.1f} dB SPL" if raw_max_rms else "N/A")
         with col2:
             duration = selected_row.get('duration_ms', 0)
@@ -161,16 +161,38 @@ if menu == "View Measurements":
                 st.metric("Peak Detected RPM", f"{int(rpm)} RPM")
             else:
                 st.metric("Detected RPM", "-")
+        with col4:
+            own_conf = selected_row.get('own_model_confidence')
+            if own_conf is not None:
+                st.metric("Model Match", f"{int(float(own_conf)*100)}%")
+            else:
+                st.metric("Acoustic Model", "Tracked")
 
         # Grafikon rajzolása (Interaktív Plotly változat) két Y tengellyel
         st.subheader("Measurement Curve")
         
         scale_mode = st.radio("Display Scale Mode:", ["Sound Pressure (dB SPL)", "Linear RMS Level"], horizontal=True)
         
-        curve_data = selected_row.get('curve', [])
+        def parse_curve_field(val):
+            if val is None:
+                return []
+            if isinstance(val, list):
+                return val
+            if isinstance(val, str):
+                try:
+                    import json
+                    parsed = json.loads(val)
+                    if isinstance(parsed, list):
+                        return parsed
+                except:
+                    pass
+            return []
+
+        curve_data = parse_curve_field(selected_row.get('curve', []))
         
         if curve_data and len(curve_data) > 0:
-            sample_period = selected_row.get('sample_period_ms', 100)
+            step_val = selected_row.get('step', 1) or 1
+            sample_period = selected_row.get('sample_period_ms', 100) * step_val
             time_axis = [i * sample_period / 1000 for i in range(len(curve_data))]
             
             # Interaktív Plotly grafikon létrehozása két Y tengellyel
@@ -183,9 +205,9 @@ if menu == "View Measurements":
 
             if scale_mode == "Sound Pressure (dB SPL)":
                 # dB SPL átszámítás
-                db_curve = [max(30.0, 120.0 + 20.0 * math.log10(max(1.0, float(v)) / 32767.0)) for v in curve_data]
-                ref_db = max(30.0, 120.0 + 20.0 * math.log10(max(1.0, ref_val) / 32767.0))
-                bg_db = max(30.0, 120.0 + 20.0 * math.log10(max(1.0, bg_val) / 32767.0))
+                db_curve = [max(30.0, 120.0 + 20.0 * math.log10(max(1.0, float(v)) / 8388608.0)) for v in curve_data]
+                ref_db = max(30.0, 120.0 + 20.0 * math.log10(max(1.0, ref_val) / 8388608.0))
+                bg_db = max(30.0, 120.0 + 20.0 * math.log10(max(1.0, bg_val) / 8388608.0))
                 
                 # Zajszint görbe (Zöld vonal - dB SPL skálán)
                 fig.add_trace(
@@ -214,7 +236,7 @@ if menu == "View Measurements":
                 )
             
             # Visszaszámláló görbe (Narancssárga vonal - Jobb Y tengely)
-            rem_curve = selected_row.get('remaining_curve', [])
+            rem_curve = parse_curve_field(selected_row.get('remaining_curve', []))
             if rem_curve and len(rem_curve) > 0:
                 fig.add_trace(
                     go.Scatter(
@@ -228,12 +250,15 @@ if menu == "View Measurements":
                 )
 
             # Nagyon halvány fordulatszám görbe (ha elérhető)
-            rpm_curve = selected_row.get('rpm_curve')
+            rpm_curve = parse_curve_field(selected_row.get('rpm_curve') or selected_row.get('freq_curve'))
             if rpm_curve and len(rpm_curve) > 0:
+                # Ha frekvencia adat (Hz), konvertáljuk RPM-re
+                blades = config.get('prop_blades', 2) if config else 2
+                rpm_vals = [(f * 60) / blades if f > 0 and f < 2000 else f for f in rpm_curve]
                 fig.add_trace(
                     go.Scatter(
                         x=time_axis, 
-                        y=rpm_curve,
+                        y=rpm_vals,
                         mode='lines',
                         name='RPM (Subtle)',
                         line=dict(color='rgba(0, 180, 255, 0.25)', width=1, dash='dash'),
@@ -244,14 +269,16 @@ if menu == "View Measurements":
                 
             # Ha be van kapcsolva a 2. repülés összehasonlítása (Flight B)
             if selected_compare_row:
-                curve_data_b = selected_compare_row.get('curve', [])
+                curve_data_b = parse_curve_field(selected_compare_row.get('curve', []))
                 if curve_data_b and len(curve_data_b) > 0:
-                    time_axis_b = [i * sample_period / 1000 for i in range(len(curve_data_b))]
+                    step_val_b = selected_compare_row.get('step', 1) or 1
+                    sample_period_b = selected_compare_row.get('sample_period_ms', 100) * step_val_b
+                    time_axis_b = [i * sample_period_b / 1000 for i in range(len(curve_data_b))]
                     p_num_b = selected_compare_row.get('pilot_number', 1)
                     p_name_b = selected_compare_row.get('pilot_name', 'B')
                     
                     if scale_mode == "Sound Pressure (dB SPL)":
-                        db_curve_b = [max(30.0, 120.0 + 20.0 * math.log10(max(1.0, float(v)) / 32767.0)) for v in curve_data_b]
+                        db_curve_b = [max(30.0, 120.0 + 20.0 * math.log10(max(1.0, float(v)) / 8388608.0)) for v in curve_data_b]
                         fig.add_trace(
                             go.Scatter(
                                 x=time_axis_b,
@@ -340,7 +367,7 @@ if menu == "View Measurements":
                 
                 db_a = max_db
                 raw_max_b = selected_compare_row.get('max_rms', 0)
-                db_b = max(30.0, 120.0 + 20.0 * math.log10(max(1.0, float(raw_max_b)) / 32767.0)) if raw_max_b else 0
+                db_b = max(30.0, 120.0 + 20.0 * math.log10(max(1.0, float(raw_max_b)) / 8388608.0)) if raw_max_b else 0
                 d_db = db_a - db_b
 
                 cmp1, cmp2 = st.columns(2)

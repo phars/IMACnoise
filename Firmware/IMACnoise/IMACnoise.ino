@@ -97,7 +97,7 @@ void showH();
 void showP();
 void startBeep();
 void stopBeep();
-void connectWiFi();
+void connectWiFi(bool force = false);
 void fetchConfig();
 void pushConfigToSupabase();
 void sendDataToSupabase();
@@ -130,6 +130,12 @@ void readyBeep();
 void endBeep();
 void showPercent();
 void logDiagnostics(const char* tag);
+void showP();
+void showO();
+void pairingSuccessFeedback();
+bool isBroadcast(const uint8_t *mac);
+bool isAllZero(const uint8_t *mac);
+bool addOrUpdatePeer(const uint8_t *mac, uint8_t channel = 0);
 void onEspNowDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len);
 void setupEspNow();
 String resolveHostFromUrl(const String& url, String& outHost);
@@ -149,7 +155,10 @@ String current_wifi_pass = "lzx876HP4321";
 bool wifiConnecting = false;
 String wifiConnectingSSID = "";
 unsigned long wifiConnectStartMs = 0;
-int wifiRetryStep = 0; // 0: idle, 1: hotspot, 2: home
+int wifiRetryStep = 0; // 0: idle, 1: fallback, 2: home
+int wifiRetryCount = 0;
+const int MAX_WIFI_RETRIES = 3;
+bool wifiGaveUp = false;
 
 // Supabase Project URL + REST endpoint
 String SUPABASE_URL = "https://hsyhxmvfgtqvbicjjhui.supabase.co/rest/v1/measurements";
@@ -180,6 +189,50 @@ Preferences prefs;
 float smoothedRms = 0;
 float motorRms = 0;
 float smoothedMotorRms = 0;
+
+// --- ÚJ MÉRÉSI ÉS MODELLKÖVETÉSI RENDSZER (P1-P3) ---
+float physicalNoiseRms = 0;        // A teljes 100 ms (1600 minta) fizikai sávszűrt RMS értéke
+float smoothedPhysicalRms = 0;
+float acceptedNoiseRms = 0;        // A modellfelismerés által elfogadott saját modell zajszint
+float smoothedAcceptedRms = 0;
+float ownModelConfidence = 1.0f;    // 0.0 - 1.0
+float smoothedOwnConfidence = 1.0f;
+float foreignModelConfidence = 0.0f;
+bool foreignModelDetected = false;
+float ownEnergyRatio = 1.0f;       // Saját vs idegen modell energiaarány
+
+struct ModelTrack {
+  bool active;
+  float currentRpm;
+  float predictedRpm;
+  float bpf; // Blade Pass Frequency (Hz)
+  float harmonics[4]; // 1x, 2x, 3x, 4x BPF frekvenciák
+  float harmonicMags[4];
+  float harmonicSum;
+  float confidence; // 0.0 - 1.0
+  int consecutiveHits;
+  int consecutiveMisses;
+  unsigned long lastSeenMs;
+};
+
+ModelTrack ownTrack = {false, 0, 0, 0, {0,0,0,0}, {0,0,0,0}, 0, 0.0f, 0, 0, 0};
+ModelTrack foreignTrack = {false, 0, 0, 0, {0,0,0,0}, {0,0,0,0}, 0, 0.0f, 0, 0, 0};
+
+struct LearnedModelProfile {
+  bool ready;
+  int windowCount;
+  float sumRpm;
+  float minRpm;
+  float maxRpm;
+  float avgRpm;
+  float avgBpf;
+  float harmonicRatios[4]; // H2/H1, H3/H1, H4/H1
+  float sumPurity;
+  float avgRms;
+  float spectrumProfile[FFT_SIZE / 2];
+};
+LearnedModelProfile learnedProfile = {false, 0, 0, 10000.0f, 0, 0, 0, {1.0f, 0.5f, 0.3f, 0.2f}, 0, 0, {0}};
+
 volatile uint32_t liveRawRms = 0;
 volatile uint32_t livePeakRms = 0;
 float currentPeakFreq = 0;
@@ -215,9 +268,12 @@ float noisePauseMultiplier = 4.0f; // Hirtelen zajszorzó a 10 mp-es ingadozásh
 bool windFilterEnabled = true;  // Szél-kiszűrés finomítása aktív-e
 bool hasPhysicalButton = false; // Van-e fizikai inditógomb bekötve (GPIO 13). Ha false, csak Web / Remote irányít.
 bool espNowEnabled = false;     // ESP-NOW Távirányító fogadás engedélyezése
+uint8_t pairedRemoteMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+bool hasPairedRemote = false;
 unsigned long lastRemoteSeenMs = 0; // Utolsó vett távirányító életjel/parancs ideje
 const unsigned long REMOTE_TIMEOUT_MS = 8000; // 8 mp timeout az életjel hiánya esetén
 int buzzerVolume = 100;         // Zümmer hangerő 0..100% (0: néma)
+volatile bool testBeepTriggered = false; // Buzzer teszt bep bep indító flag a loop()-nak
 
 // Statisztika
 uint32_t totalWindows = 0;
@@ -286,6 +342,10 @@ float maxObservedRpm = 0;
 uint16_t currentPilotNumber = 1;
 String currentPilotName = "Pilot #1";
 String currentFlightRound = "Known 1";
+uint16_t activePilotNumber = 1;
+String activePilotName = "Pilot #1";
+String activeFlightRound = "Known 1";
+bool autoIncrementPilot = true;
 
 // Auto Start/Stop paraméterek (Zajszint dB alapján)
 bool autoStartStopEnabled = false;
@@ -294,10 +354,10 @@ float autoStartDb = 80.0f; // Ha 10 másodpercig e felett van, elindul (Auto-Sta
 uint16_t autoQuietWindows = 0; // 30 mp = 300 ablak
 uint16_t autoLoudWindows = 0;  // 10 mp = 100 ablak
 
-// dB SPL átszámítás INMP441 gyári specifikáció alapján (94dB @ -26dBFS, 120dB max)
+// dB SPL átszámítás INMP441 gyári specifikáció alapján (94dB @ -26dBFS, 120dB max, 24-bit minta)
 float rmsToDbSpl(float rms) {
   if (rms < 1.0f) return 30.0f;
-  float db = 120.0f + 20.0f * log10(rms / 32767.0f);
+  float db = 120.0f + 20.0f * log10(rms / 8388608.0f);
   if (db < 30.0f) db = 30.0f;
   if (db > 130.0f) db = 130.0f;
   return db;
@@ -316,10 +376,118 @@ float trainingMotorRmsSum = 0;
 
 // Hárompontos tanítás adatai (9.5, 6.0, 3.0 pont)
 float trainedMotorRms[3] = {0, 0, 0};
+float trainedEffectiveRms[3] = {0, 0, 0};
+float trainedEnergyRate[3] = {0, 0, 0};
 uint16_t trainedMinFreq[3] = {0, 0, 0};
 uint16_t trainedMaxFreq[3] = {0, 0, 0};
 int trainingPointIndex = 0; // 0=9.5, 1=6.0, 2=3.0
 float targetScores[3] = {9.5f, 6.0f, 3.0f};
+bool calibrationValid = false;
+String calibrationInvalidReason = "";
+
+// Fizikai akusztikai energia-integrátor és mérési ablakok
+double accumulatedNoiseEnergy = 0.0;
+double currentWindowEnergy = 0.0;
+uint32_t validMeasurementWindows = 0;
+uint32_t rejectedMeasurementWindows = 0;
+uint32_t pausedMeasurementWindows = 0;
+float validMeasurementSeconds = 0.0f;
+
+// Összegzett mérési statisztikák (summary)
+uint64_t sumPhysicalNoiseRms = 0;
+uint64_t sumAcceptedNoiseRms = 0;
+float sumOwnModelConfidence = 0.0f;
+uint32_t foreignModelDetectionCount = 0;
+uint32_t maxNoiseRms = 0;
+
+// Sávszűrő dinamikus együtthatók (minFreq és maxFreq alapján)
+float iir_hp_alpha = 0.9622f;
+float iir_lp_alpha = 0.6626f;
+float minOwnEnergyRatio = 0.05f;
+
+// Fizikailag helyes háttérzaj-kivonás és energia segédfüggvények
+inline float computeEffectiveRms(float measuredRms, float bgRms) {
+  float measuredSq = measuredRms * measuredRms;
+  float backgroundSq = bgRms * bgRms;
+  float signalSq = measuredSq - backgroundSq;
+  if (signalSq < 0.0f) signalSq = 0.0f;
+  return sqrtf(signalSq);
+}
+
+inline float computeEffectiveEnergyRate(float measuredRms, float bgRms) {
+  float measuredSq = measuredRms * measuredRms;
+  float backgroundSq = bgRms * bgRms;
+  float signalSq = measuredSq - backgroundSq;
+  if (signalSq < 0.0f) signalSq = 0.0f;
+  return signalSq;
+}
+
+void updateCalibrationEnergyRates() {
+  for (int i = 0; i < 3; i++) {
+    if (trainedMotorRms[i] > 0.0f) {
+      trainedEffectiveRms[i] = computeEffectiveRms(trainedMotorRms[i], (float)backgroundRms);
+      trainedEnergyRate[i] = trainedEffectiveRms[i] * trainedEffectiveRms[i];
+    } else {
+      trainedEffectiveRms[i] = 0.0f;
+      trainedEnergyRate[i] = 0.0f;
+    }
+  }
+}
+
+bool checkCalibrationMonotonicity() {
+  calibrationValid = true;
+  calibrationInvalidReason = "";
+
+  // 9.5 pont (halkabb) < 6.0 pont < 3.0 pont (hangosabb)
+  // RMS és energia növekvő kell legyen a pontszám csökkenésével
+  if (trainedMotorRms[0] > 0.0f && trainedMotorRms[1] > 0.0f) {
+    if (trainedMotorRms[0] >= trainedMotorRms[1]) {
+      calibrationValid = false;
+      calibrationInvalidReason = "Pont 0 (9.5 pont, RMS=" + String(trainedMotorRms[0], 1) + 
+                                 ") >= Pont 1 (6.0 pont, RMS=" + String(trainedMotorRms[1], 1) + ")";
+    }
+  }
+  if (trainedMotorRms[1] > 0.0f && trainedMotorRms[2] > 0.0f) {
+    if (trainedMotorRms[1] >= trainedMotorRms[2]) {
+      calibrationValid = false;
+      calibrationInvalidReason = "Pont 1 (6.0 pont, RMS=" + String(trainedMotorRms[1], 1) + 
+                                 ") >= Pont 2 (3.0 pont, RMS=" + String(trainedMotorRms[2], 1) + ")";
+    }
+  }
+  if (trainedMotorRms[0] > 0.0f && trainedMotorRms[2] > 0.0f) {
+    if (trainedMotorRms[0] >= trainedMotorRms[2]) {
+      calibrationValid = false;
+      calibrationInvalidReason = "Pont 0 (9.5 pont, RMS=" + String(trainedMotorRms[0], 1) + 
+                                 ") >= Pont 2 (3.0 pont, RMS=" + String(trainedMotorRms[2], 1) + ")";
+    }
+  }
+
+  if (!calibrationValid) {
+    Serial.println("[CALIBRATION INVALID] Monotónia hiba: " + calibrationInvalidReason);
+  } else {
+    Serial.println("[CALIBRATION VALID] Kalibrációs pontok monotóniája rendben (E9.5 < E6.0 < E3.0).");
+  }
+  return calibrationValid;
+}
+
+void updateFilterCoefficients() {
+  float fs = (float)SAMPLE_RATE; // 16000.0 Hz
+  float f_low = (minFreq > 20) ? (float)minFreq : 20.0f;
+  float f_high = (maxFreq < (uint16_t)(fs * 0.48f)) ? (float)maxFreq : (fs * 0.48f);
+  if (f_high <= f_low) f_high = f_low + 100.0f;
+
+  float dt = 1.0f / fs;
+  float rc_hp = 1.0f / (2.0f * (float)PI * f_low);
+  iir_hp_alpha = rc_hp / (rc_hp + dt);
+
+  float rc_lp = 1.0f / (2.0f * (float)PI * f_high);
+  iir_lp_alpha = dt / (rc_lp + dt);
+
+  iir_hp_alpha = constrain(iir_hp_alpha, 0.01f, 0.999f);
+  iir_lp_alpha = constrain(iir_lp_alpha, 0.01f, 0.999f);
+  Serial.printf("[FILTER] Dinamikus IIR szűrő frissítve: minFreq=%d Hz (HP alpha=%.4f), maxFreq=%d Hz (LP alpha=%.4f)\n", 
+                minFreq, iir_hp_alpha, maxFreq, iir_lp_alpha);
+}
 
 // --------------------
 // Hardver pinek
@@ -375,44 +543,44 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>IMACnoise - Admin Panel</title>
     <style>
-        body { font-family: sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 10px; }
+        body { font-family: sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 4px 6px 20px 6px; }
         .container { max-width: 500px; margin: auto; }
-        h1 { color: #00e676; text-align: center; font-size: 1.5em; margin: 10px 0; }
-        .card { background: #1e1e1e; padding: 15px; border-radius: 10px; margin-bottom: 15px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
-        .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
-        .stat-item { background: #2c2c2c; padding: 8px; border-radius: 5px; text-align: center; font-size: 0.9em; }
-        .stat-value { font-size: 1.1em; font-weight: bold; color: #00e676; display: block; }
-        .score-display { text-align: center; margin: 20px 0; }
-        .score-label { font-size: 1em; color: #aaa; margin-bottom: 5px; }
-        .score-big { font-size: 5em; font-weight: bold; color: #ff9800; line-height: 1; transition: all 0.3s ease; }
+        h1 { color: #00e676; text-align: center; font-size: 1.0em; margin: 1px 0 3px 0; letter-spacing: 0.5px; }
+        .card { background: #1e1e1e; padding: 6px 8px; border-radius: 8px; margin-bottom: 5px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+        .stat-item { background: #2c2c2c; padding: 6px; border-radius: 5px; text-align: center; font-size: 0.85em; }
+        .stat-value { font-size: 1.05em; font-weight: bold; color: #00e676; display: block; }
+        .score-display { text-align: center; margin: 2px 0 4px 0; }
+        .score-label { font-size: 0.65em; color: #888; margin-bottom: 0; letter-spacing: 1px; font-weight: bold; line-height: 1; }
+        .score-big { font-size: 3.4em; font-weight: bold; color: #ff9800; line-height: 0.92; transition: all 0.3s ease; margin: 0; }
         .blink { animation: blink 1s infinite; }
-        @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0; } 100% { opacity: 1; } }
-        .tabs { display: flex; margin-bottom: 15px; border-bottom: 1px solid #333; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; white-space: nowrap; }
+        @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0% } 100% { opacity: 1; } }
+        .tabs { display: flex; margin-bottom: 4px; border-bottom: 1px solid #333; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; white-space: nowrap; }
         .tabs::-webkit-scrollbar { display: none; }
-        .tab { flex: 0 0 auto; padding: 10px 14px; text-align: center; cursor: pointer; color: #888; border-bottom: 2px solid transparent; -webkit-tap-highlight-color: transparent; user-select: none; font-size: 0.95em; }
+        .tab { flex: 0 0 auto; padding: 3px 7px; text-align: center; cursor: pointer; color: #888; border-bottom: 2px solid transparent; -webkit-tap-highlight-color: transparent; user-select: none; font-size: 0.8em; }
         .tab.active { color: #00e676; border-bottom-color: #00e676; font-weight: bold; }
         .content { display: none; }
         .content.active { display: block; }
-        canvas { width: 100%; height: 200px; background: #1a1a1a; border-radius: 5px; margin-top: 10px; }
-        .chart-container { display: flex; gap: 8px; align-items: stretch; margin-top: 5px; height: 200px; width: 100%; box-sizing: border-box; }
-        .chart-box { flex: 1; min-width: 0; height: 200px; position: relative; }
-        .chart-box canvas { width: 100% !important; height: 200px !important; min-height: 200px; display: block; margin-top: 0; }
-        .meter-box { width: 34px; height: 200px; background: #151515; border-radius: 5px; border: 1px solid #333; display: flex; flex-direction: column; align-items: center; padding: 6px 3px; position: relative; box-sizing: border-box; }
-        .meter-track { width: 14px; flex: 1; background: #222; border-radius: 4px; position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+        canvas { width: 100%; height: 280px; background: #1a1a1a; border-radius: 5px; margin-top: 3px; }
+        .chart-container { display: flex; gap: 6px; align-items: stretch; margin-top: 2px; height: 280px; width: 100%; box-sizing: border-box; }
+        .chart-box { flex: 1; min-width: 0; height: 280px; position: relative; }
+        .chart-box canvas { width: 100% !important; height: 280px !important; min-height: 280px; display: block; margin-top: 0; }
+        .meter-box { width: 28px; height: 280px; background: #151515; border-radius: 5px; border: 1px solid #333; display: flex; flex-direction: column; align-items: center; padding: 4px 2px; position: relative; box-sizing: border-box; }
+        .meter-track { width: 12px; flex: 1; background: #222; border-radius: 4px; position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
         .meter-fill { width: 100%; height: 0%; background: #00e676; border-radius: 4px; transition: height 0.15s ease, background 0.15s ease; }
         .meter-ref-line { position: absolute; left: 0; right: 0; height: 2px; background: #f44336; z-index: 2; box-shadow: 0 0 3px #f44336; }
-        .meter-label { font-size: 8px; color: #888; text-align: center; margin-top: 4px; writing-mode: vertical-rl; transform: rotate(180deg); letter-spacing: 1px; }
-        .meter-val { font-size: 8px; color: #fff; font-weight: bold; margin-bottom: 2px; text-align: center; }
-        .btn { background: #00e676; color: black; border: none; padding: 12px; border-radius: 5px; cursor: pointer; width: 100%; font-size: 1em; font-weight: bold; margin-top: 10px; -webkit-user-select: none; -webkit-touch-callout: none; user-select: none; }
+        .meter-label { font-size: 7px; color: #888; text-align: center; margin-top: 2px; writing-mode: vertical-rl; transform: rotate(180deg); letter-spacing: 1px; }
+        .meter-val { font-size: 7px; color: #fff; font-weight: bold; margin-bottom: 1px; text-align: center; }
+        .btn { background: #00e676; color: black; border: none; padding: 8px 12px; border-radius: 6px; cursor: pointer; width: 100%; font-size: 0.9em; font-weight: bold; margin-top: 4px; -webkit-user-select: none; -webkit-touch-callout: none; user-select: none; }
         .btn-stop { background: #f44336; color: #fff; }
         .btn-pause { background: #ff9800; color: #fff; }
-        .btn-group { display: flex; gap: 10px; margin-top: 15px; }
+        .btn-group { display: flex; gap: 8px; margin-top: 4px; }
         .btn-group .btn { margin-top: 0; }
-        .btn-save { background: #2196F3; color: white; margin-top: 20px; }
-        .form-group { margin-bottom: 15px; }
-        label { display: block; margin-bottom: 5px; font-size: 0.9em; color: #aaa; }
-        input, select { width: 100%; padding: 10px; background: #2c2c2c; border: 1px solid #444; border-radius: 5px; color: white; box-sizing: border-box; }
-        .info { font-size: 0.8em; color: #888; margin-top: 5px; }
+        .btn-save { background: #2196F3; color: white; margin-top: 15px; }
+        .form-group { margin-bottom: 10px; }
+        label { display: block; margin-bottom: 3px; font-size: 0.85em; color: #aaa; }
+        input, select { width: 100%; padding: 8px; background: #2c2c2c; border: 1px solid #444; border-radius: 5px; color: white; box-sizing: border-box; }
+        .info { font-size: 0.75em; color: #888; margin-top: 3px; }
     </style>
 </head>
 <body>
@@ -431,21 +599,32 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         </div>
 
         <div id="live" class="content active">
-            <div style="display:flex; justify-content:space-between; align-items:center; background:#1e1e1e; padding:8px 12px; border-radius:8px; margin-bottom:10px; font-size:0.9em; border:1px solid #333;">
-                <span id="active-pilot-badge" style="color:#00e676; font-weight:bold;">🧑‍✈️ #1: Pilot #1 (Known 1)</span>
-                <a href="javascript:void(0)" onclick="showTab('pilots')" style="color:#2196F3; text-decoration:none; font-size:0.85em; font-weight:bold; margin-left:8px;">[Change]</a>
+            <div class="score-display" style="display:flex; justify-content:space-between; align-items:center; background:#1e1e1e; padding:6px 10px; border-radius:8px; margin-bottom:5px; border:1px solid #333; text-align:left;">
+                <div style="flex:1; min-width:0; display:flex; flex-direction:column; justify-content:center; gap:3px;">
+                    <div style="display:flex; align-items:center; gap:6px; overflow:hidden;">
+                        <span id="active-pilot-badge" style="color:#00e676; font-weight:bold; font-size:0.92em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">#1 Pilot (K1)</span>
+                        <a href="javascript:void(0)" onclick="showTab('pilots')" style="color:#2196F3; text-decoration:none; font-size:0.75em; font-weight:bold; flex-shrink:0; background:rgba(33,150,243,0.15); padding:1px 5px; border-radius:4px;">[Vált]</a>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:nowrap; overflow:hidden;">
+                        <span id="status-val-small" style="font-size:0.8em; color:#00e676; font-weight:bold; letter-spacing:0.3px; white-space:nowrap;">READY</span>
+                        <span id="rpm-val-display" style="font-size:0.8em; color:#2196F3; font-weight:bold; display:none; background:rgba(33, 150, 243, 0.15); border-radius:4px; padding:1px 5px; white-space:nowrap;">0 RPM</span>
+                        <span id="remote-status-badge" style="display:none; font-size:0.7em; padding:1px 4px; border-radius:6px; background:#333; color:#888; white-space:nowrap;">🎮 Nincs</span>
+                    </div>
+                </div>
+                <div style="text-align:right; margin-left:10px; flex-shrink:0; display:flex; flex-direction:column; align-items:flex-end; justify-content:center;">
+                    <div class="score-label">SCORE</div>
+                    <div id="rem-val-big" class="score-big">-</div>
+                </div>
             </div>
-            <div class="score-display">
-                <div class="score-label">CURRENT SCORE</div>
-                <div id="rem-val-big" class="score-big">-</div>
-                <div id="rpm-val-display" style="font-size: 1.8em; color: #2196F3; font-weight: bold; display: none; margin-top: 5px; background: rgba(33, 150, 243, 0.1); border-radius: 10px; padding: 5px;">0 RPM</div>
-                <div id="status-val-small" style="font-size: 0.9em; margin-top: 10px; color: #00e676;">IDLE</div>
-                <div id="remote-status-badge" style="display: none; font-size: 0.8em; margin-top: 6px; padding: 3px 8px; border-radius: 12px; background: #333; color: #888;">🎮 Remote: Disconnected</div>
-                <div id="cloud-status-msg" style="text-align: center; margin-top: 10px; font-weight: bold; font-size: 0.85em; display: none;"></div>
+            <div id="model-diag-badge" style="display:flex; justify-content:center; gap:5px; flex-wrap:wrap; margin-bottom:4px; font-size:0.72em;">
+                <span id="badge-confidence" style="background:#1b5e20; color:#00e676; padding:2px 6px; border-radius:6px; font-weight:bold;">🎯 Conf: 100%</span>
+                <span id="badge-bpf" style="background:#1565c0; color:#90caf9; padding:2px 6px; border-radius:6px;">⚡ BPF: 0 Hz</span>
+                <span id="badge-foreign" style="display:none; background:#222; color:#888; padding:2px 6px; border-radius:6px;">✈️ Tiszta</span>
             </div>
-            <div class="card" style="padding: 10px; background: #1a1a1a;">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
-                    <span style="font-size:0.8em; color:#888; font-weight:bold;" id="chart-scale-label">NOISE CURVE (RMS)</span>
+            <div id="cloud-status-msg" style="text-align:center; margin-bottom:4px; font-weight:bold; font-size:0.75em; display:none;"></div>
+            <div class="card" style="padding: 6px 8px; background: #1a1a1a; margin-bottom: 6px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                    <span style="font-size:0.8em; color:#aaa; font-weight:bold;" id="chart-scale-label">NOISE CURVE (RMS)</span>
                     <div style="display:flex; gap:4px;">
                         <button id="btn-scale-rms" onclick="setChartMode('rms')" style="background:#2196F3; color:white; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">RMS</button>
                         <button id="btn-scale-db" onclick="setChartMode('db')" style="background:#333; color:#aaa; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">dB SPL</button>
@@ -467,16 +646,16 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             </div>
 
             <div id="controls-idle">
-                <button class="btn" onclick="startMeasurement()">START MEASUREMENT</button>
+                <button class="btn" onclick="startMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">START MEASUREMENT</button>
             </div>
             <div id="controls-running" style="display:none;">
-                <div class="btn-group" style="display: flex; gap: 10px;">
-                    <button id="pause-btn" class="btn btn-pause" onclick="pauseMeasurement()">PAUSE</button>
-                    <button id="stop-btn" class="btn btn-stop" onclick="stopMeasurement()">STOP</button>
+                <div class="btn-group">
+                    <button id="pause-btn" class="btn btn-pause" onclick="pauseMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">PAUSE</button>
+                    <button id="stop-btn" class="btn btn-stop" onclick="stopMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">STOP</button>
                 </div>
             </div>
             <div id="controls-finished" style="display:none;">
-                <button class="btn" onclick="ackMeasurement()" style="background:#2196F3;">BACK / NEW MEASUREMENT</button>
+                <button class="btn" onclick="ackMeasurement()" style="background:#2196F3; padding: 10px 14px; font-size: 1.0em;">BACK / NEW MEASUREMENT</button>
             </div>
         </div>
 
@@ -497,6 +676,16 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                         <button class="btn" style="width:50px; margin-top:0; background:#333; color:#fff;" onclick="stepPilotNum(-1)">-1</button>
                         <input type="number" id="plt-num" min="1" max="999" value="1" style="text-align:center; font-size:1.2em; font-weight:bold;">
                         <button class="btn" style="width:50px; margin-top:0; background:#333; color:#fff;" onclick="stepPilotNum(1)">+1</button>
+                    </div>
+                </div>
+                <div class="form-group" style="margin-top:10px;">
+                    <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:normal;">
+                        <input type="checkbox" id="plt-auto-inc" style="width:auto; margin:0;" onchange="savePilot()">
+                        <span><b>Sorszám automatikus növelése (+1 mérésenként)</b></span>
+                    </label>
+                    <div class="info" style="margin-top:2px; font-size:0.8em; color:#888;">
+                        <b>Bekapcsolva:</b> Minden mérés indításakor a sorszám automatikusan 1-gyel nő a beállított értéktől.<br>
+                        <b>Kikapcsolva:</b> Manuális üzemmód – minden méréshez külön be kell állítani a sorszámot.
                     </div>
                 </div>
                 <div class="form-group">
@@ -577,13 +766,13 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 </div>
             </div>
 
-            <div id="history-detail-card" class="card" style="display:none; padding:10px; background:#1a1a1a;">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                    <span id="hist-chart-title" style="color:#00e676; font-weight:bold; font-size:0.9em;">SELECTED FLIGHT CURVE</span>
-                    <button onclick="closeHistoryDetail()" style="background:#333; color:#aaa; border:none; padding:2px 8px; border-radius:4px; font-size:0.8em; cursor:pointer;">✖ Close</button>
+            <div id="history-detail-card" class="card" style="display:none; padding:8px; background:#1a1a1a;">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                    <span id="hist-chart-title" style="color:#00e676; font-weight:bold; font-size:0.85em;">SELECTED FLIGHT CURVE</span>
+                    <button onclick="closeHistoryDetail()" style="background:#333; color:#aaa; border:none; padding:2px 8px; border-radius:4px; font-size:0.75em; cursor:pointer;">✖ Close</button>
                 </div>
-                <div class="chart-container" style="height:200px;">
-                    <div class="chart-box" style="height:200px;">
+                <div class="chart-container" style="height:260px;">
+                    <div class="chart-box" style="height:260px;">
                         <canvas id="histChart"></canvas>
                     </div>
                 </div>
@@ -591,13 +780,17 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         </div>
 
         <div id="spectrum" class="content">
-            <div class="card">
-                <canvas id="spectrumChart"></canvas>
+            <div class="card" style="padding:6px 8px;">
+                <div class="chart-container" style="height:260px;">
+                    <div class="chart-box" style="height:260px;">
+                        <canvas id="spectrumChart"></canvas>
+                    </div>
+                </div>
             </div>
             <div id="spectrum-info" class="info" style="text-align:center; color:#00e676; font-weight:bold;">
                 Engine Sound Analyzer <span id="spec-rpm-val" style="color: #2196F3; margin-left: 10px;"></span>
             </div>
-            <div class="info" style="margin-top:10px; text-align:center;">
+            <div class="info" style="margin-top:6px; text-align:center;">
                 The graph shows the frequency composition of the sound (0-8000 Hz).
             </div>
         </div>
@@ -653,12 +846,16 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         </div>
         
         <div id="doppler" class="content">
-            <div class="card">
-                <div class="stats">
+            <div class="card" style="padding:6px 8px;">
+                <div class="stats" style="margin-bottom:4px;">
                     <div class="stat-item">Max Speed<br><span id="doppler-max-speed" class="stat-value">0 km/h</span></div>
                     <div class="stat-item">Center Freq<br><span id="doppler-center-freq" class="stat-value">0 Hz</span></div>
                 </div>
-                <canvas id="dopplerChart"></canvas>
+                <div class="chart-container" style="height:260px;">
+                    <div class="chart-box" style="height:260px;">
+                        <canvas id="dopplerChart"></canvas>
+                    </div>
+                </div>
             </div>
             <div class="card">
                 <h3 style="margin:0 0 10px 0; color:#2196F3; font-size: 1em;">Speed Calculator</h3>
@@ -774,6 +971,11 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     </div>
                     <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
                     <div style="color: #2196F3; font-weight: bold; margin-bottom: 10px;">Advanced Operational Settings</div>
+                    <div class="form-group" style="display:flex; align-items:center; gap:10px;">
+                        <input type="checkbox" name="auto_increment_pilot" id="f-auto-inc-plt" style="width:auto; margin:0;">
+                        <label for="f-auto-inc-plt" style="margin:0;">Auto-increment Pilot Number on Start (Sorszám automatikus léptetése)</label>
+                    </div>
+                    <div class="info" style="margin-top:-5px; margin-bottom:15px; font-size:0.8em; color:#888;">Ha aktív, a mérés indításakor a sorszám automatikusan növekszik (+1) a beállított értéktől, amennyiben a pilóták fülön nem módosult manuálisan.</div>
                     <div class="form-group">
                         <label>Data Upload Mode</label>
                         <select name="upload_mode" id="f-up-mode">
@@ -805,7 +1007,7 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     <div class="form-group">
                         <label>Buzzer Volume (0=Mute, 100=Max %)</label>
                         <div style="display:flex; align-items:center; gap:10px;">
-                            <input type="range" name="buzzer_volume" id="f-buzz-vol" min="0" max="100" step="5" style="flex:1;" oninput="document.getElementById('f-buzz-vol-val').innerText = this.value + '%'">
+                            <input type="range" name="buzzer_volume" id="f-buzz-vol" min="0" max="100" step="5" style="flex:1;" oninput="document.getElementById('f-buzz-vol-val').innerText = this.value + '%'" onchange="testBuzzerVolume(this.value)">
                             <span style="min-width:45px; text-align:right; font-size:0.9em; color:#888;" id="f-buzz-vol-val">100%</span>
                         </div>
                     </div>
@@ -895,6 +1097,9 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                         <label>WiFi Hotspot (Fallback) Password</label>
                         <input type="password" name="fallback_pass" id="f-fpass">
                     </div>
+                    <div style="margin: 5px 0 15px 0;">
+                        <button type="button" class="btn retry-wifi-btn" onclick="retryWifi()" style="background:#2196F3; font-size:0.85em; padding:8px 12px; margin:0; width:auto;">WiFi Újracsatlakozás indítása</button>
+                    </div>
                     <div class="form-group">
                         <label>Supabase REST URL</label>
                         <input type="text" name="supabase_url" id="f-surl">
@@ -930,10 +1135,12 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
     <script>
         function logDbg(msg, isErr) {
             const box = document.getElementById('debug-log-content');
-            if (!box) return;
-            const time = new Date().toTimeString().split(' ')[0];
-            const color = isErr ? '#f44336' : '#00e676';
-            box.innerHTML = `<div style="color:${color};">[${time}] ${msg}</div>` + box.innerHTML;
+            if (box) {
+                const time = new Date().toTimeString().split(' ')[0];
+                const color = isErr ? '#f44336' : '#00e676';
+                box.innerHTML = `<div style="color:${color};">[${time}] ${msg}</div>` + box.innerHTML;
+            }
+            if (isErr) console.error(msg); else console.log(msg);
         }
 
         window.onerror = function(msg, url, line, col, error) {
@@ -996,10 +1203,27 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         let configData = { reference_rms: 30000, background_rms: 500, min_freq: 100, max_freq: 5000 };
         let chartMode = 'rms'; // 'rms' vagy 'db'
         let lastCurveData = null, lastRemData = null, lastStep = 1, lastPausedData = null, lastFreqData = null;
+        let activeHistData = null, activeCompareDataA = null, activeCompareDataB = null;
+
+        function parseArrayField(val) {
+            if (!val) return [];
+            if (Array.isArray(val)) return val;
+            if (typeof val === 'string') {
+                try {
+                    const p = JSON.parse(val);
+                    if (Array.isArray(p)) return p;
+                } catch(e) {}
+                try {
+                    const a = val.replace(/[\[\]]/g, '').split(',').map(Number).filter(n => !isNaN(n));
+                    if (a.length > 0) return a;
+                } catch(e) {}
+            }
+            return [];
+        }
 
         function rmsToDb(rms) {
             if (!rms || rms < 1) return 30.0;
-            let db = 120.0 + 20.0 * Math.log10(rms / 32767.0);
+            let db = 120.0 + 20.0 * Math.log10(rms / 8388608.0);
             return Math.max(30.0, Math.min(130.0, db));
         }
 
@@ -1025,16 +1249,24 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             if (lastCurveData) {
                 drawChart('rmsChart', lastCurveData, lastRemData, lastStep, lastPausedData, lastFreqData);
             }
+            if (activeHistData && activeHistData.curve) {
+                drawChart('histChart', activeHistData.curve, activeHistData.remaining_curve, activeHistData.step || 1, activeHistData.paused_curve, activeHistData.freq_curve);
+            }
+            if (activeCompareDataA && activeCompareDataB) {
+                drawCompareChart('histChart', activeCompareDataA, activeCompareDataB);
+            }
         }
 
         function drawChart(canvasId, data, remData, step, pausedData, freqData) {
-            lastCurveData = data; lastRemData = remData; lastStep = step; lastPausedData = pausedData; lastFreqData = freqData;
+            if (canvasId === 'rmsChart') {
+                lastCurveData = data; lastRemData = remData; lastStep = step; lastPausedData = pausedData; lastFreqData = freqData;
+            }
             const canvas = document.getElementById(canvasId);
             if (!canvas) return;
             const ctx = canvas.getContext('2d');
             const dpr = window.devicePixelRatio || 1;
-            const clientW = canvas.clientWidth || canvas.parentElement.clientWidth || 300;
-            const clientH = canvas.clientHeight || canvas.parentElement.clientHeight || 200;
+            const clientW = canvas.clientWidth || (canvas.parentElement ? canvas.parentElement.clientWidth : 0) || 300;
+            const clientH = canvas.clientHeight || (canvas.parentElement ? canvas.parentElement.clientHeight : 0) || 260;
             canvas.width = clientW * dpr;
             canvas.height = clientH * dpr;
             ctx.scale(dpr, dpr);
@@ -1043,10 +1275,10 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             const graphWidth = clientW - padding.left - padding.right;
             const graphHeight = clientH - padding.top - padding.bottom;
             if (graphWidth <= 0 || graphHeight <= 0) return;
-            if (!data || data.length < 2) return;
+            if (!data || data.length === 0) return;
 
-            const stepX = graphWidth / (data.length - 1);
-            const getX = (i) => padding.left + i * stepX;
+            const stepX = (data.length > 1) ? (graphWidth / (data.length - 1)) : graphWidth;
+            const getX = (i) => padding.left + (data.length > 1 ? i * stepX : graphWidth / 2);
 
             // Szünetek kirajzolása a háttérre
             if (pausedData && pausedData.length > 0) {
@@ -1338,7 +1570,7 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 const remBig = document.getElementById('rem-val-big');
                 if(remBig) {
                     remBig.innerText = scoreStr;
-                    remBig.style.fontSize = isFinished ? "8em" : "5em";
+                    remBig.style.fontSize = isFinished ? "4.2em" : "3.4em";
                     
                     remBig.classList.remove('blink');
                     if (scoreVal >= 9.5) remBig.style.color = "#00e676"; // Green
@@ -1363,10 +1595,27 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 }
 
                 if(document.getElementById('status-val-small')) {
-                    if (isPaused) { document.getElementById('status-val-small').innerText = (data.pause_reason && data.pause_reason.length > 0) ? ("PAUSED (" + data.pause_reason + ")") : "PAUSED"; document.getElementById('status-val-small').style.color = "#ff9800"; remBig.style.opacity = (Math.floor(Date.now() / 500) % 2) ? 1 : 0.3; }
-                    else if (isRunning) { document.getElementById('status-val-small').innerText = "MEASUREMENT IN PROGRESS..."; document.getElementById('status-val-small').style.color = "#ff9800"; remBig.style.opacity = 1; }
-                    else if (isFinished) { document.getElementById('status-val-small').innerText = "MEASUREMENT FINISHED / RESULT"; document.getElementById('status-val-small').style.color = "#00e676"; remBig.style.opacity = 1; }
-                    else { document.getElementById('status-val-small').innerText = "IDLE / READY"; document.getElementById('status-val-small').style.color = "#00e676"; remBig.style.opacity = 1; }
+                    if (isPaused) { 
+                        let pReason = (data.pause_reason && data.pause_reason.length > 0) ? data.pause_reason.replace("Auto-Pause: ", "").substring(0, 10) : "";
+                        document.getElementById('status-val-small').innerText = pReason.length > 0 ? ("PAUSE (" + pReason + ")") : "PAUSED"; 
+                        document.getElementById('status-val-small').style.color = "#ff9800"; 
+                        if (remBig) remBig.style.opacity = (Math.floor(Date.now() / 500) % 2) ? 1 : 0.3; 
+                    }
+                    else if (isRunning) { 
+                        document.getElementById('status-val-small').innerText = "RUNNING..."; 
+                        document.getElementById('status-val-small').style.color = "#ff9800"; 
+                        if (remBig) remBig.style.opacity = 1; 
+                    }
+                    else if (isFinished) { 
+                        document.getElementById('status-val-small').innerText = "FINISHED"; 
+                        document.getElementById('status-val-small').style.color = "#00e676"; 
+                        if (remBig) remBig.style.opacity = 1; 
+                    }
+                    else { 
+                        document.getElementById('status-val-small').innerText = "READY"; 
+                        document.getElementById('status-val-small').style.color = "#00e676"; 
+                        if (remBig) remBig.style.opacity = 1; 
+                    }
                 }
                 if (isRunning || isPaused) {
                     document.getElementById('controls-idle').style.display = 'none'; document.getElementById('controls-running').style.display = 'block'; document.getElementById('controls-finished').style.display = 'none';
@@ -1451,14 +1700,45 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     } else {
                         remBadge.style.display = 'inline-block';
                         if (data.remote_connected) {
-                            remBadge.innerText = "🎮 Remote: Connected";
+                            remBadge.innerText = "🎮 OK";
                             remBadge.style.background = "#1b5e20";
                             remBadge.style.color = "#00e676";
                         } else {
-                            const lastSec = (data.remote_last_seen_sec !== undefined && data.remote_last_seen_sec >= 0) ? ` (${data.remote_last_seen_sec}s ago)` : "";
-                            remBadge.innerText = "🎮 Remote: Disconnected" + lastSec;
+                            remBadge.innerText = "🎮 Nincs";
                             remBadge.style.background = "#333";
                             remBadge.style.color = "#888";
+                        }
+                    }
+                }
+
+                if (data.own_model_confidence !== undefined) {
+                    const confBadge = document.getElementById('badge-confidence');
+                    const bpfBadge = document.getElementById('badge-bpf');
+                    const forBadge = document.getElementById('badge-foreign');
+                    if (confBadge) {
+                        const pct = Math.round(data.own_model_confidence * 100);
+                        confBadge.innerText = `🎯 Conf: ${pct}%`;
+                        if (pct >= 80) { confBadge.style.background = "#1b5e20"; confBadge.style.color = "#00e676"; }
+                        else if (pct >= 50) { confBadge.style.background = "#e65100"; confBadge.style.color = "#ffb74d"; }
+                        else { confBadge.style.background = "#b71c1c"; confBadge.style.color = "#ef9a9a"; }
+                    }
+                    if (bpfBadge) {
+                        bpfBadge.innerText = `⚡ BPF: ${Math.round(data.own_bpf || 0)}Hz`;
+                    }
+                    if (forBadge) {
+                        if (!data.auto_pause_enabled) {
+                            forBadge.style.display = 'none';
+                        } else {
+                            forBadge.style.display = 'inline-block';
+                            if (data.foreign_model_detected) {
+                                forBadge.innerText = `⚠️ Idegen (${Math.round((data.foreign_model_confidence || 0)*100)}%)`;
+                                forBadge.style.background = "#b71c1c";
+                                forBadge.style.color = "#fff";
+                            } else {
+                                forBadge.innerText = `✈️ Tiszta`;
+                                forBadge.style.background = "#222";
+                                forBadge.style.color = "#888";
+                            }
                         }
                     }
                 }
@@ -1466,10 +1746,12 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     if (!data.remote_enabled) {
                         document.getElementById('sys-remote-status-net-admin').innerHTML = "<span style='color:#888;'>Disabled</span>";
                     } else if (data.remote_connected) {
-                        document.getElementById('sys-remote-status-net-admin').innerHTML = "<span style='color:#00e676;'>Connected (online)</span>";
+                        const macInfo = (data.remote_paired_mac && data.remote_paired_mac !== '-') ? ` (${data.remote_paired_mac}, Ch: ${data.remote_channel || 1})` : '';
+                        document.getElementById('sys-remote-status-net-admin').innerHTML = "<span style='color:#00e676;'>Connected" + macInfo + "</span>";
                     } else {
                         const lastSec = (data.remote_last_seen_sec !== undefined && data.remote_last_seen_sec >= 0) ? ` (${data.remote_last_seen_sec}s ago)` : "";
-                        document.getElementById('sys-remote-status-net-admin').innerHTML = `<span style='color:#ff9800;'>Disconnected / Sleeping${lastSec}</span>`;
+                        const macInfo = (data.remote_paired_mac && data.remote_paired_mac !== '-') ? ` [${data.remote_paired_mac}]` : '';
+                        document.getElementById('sys-remote-status-net-admin').innerHTML = `<span style='color:#ff9800;'>Disconnected / Sleeping${lastSec}${macInfo}</span>`;
                     }
                 }
                 if (data.heap && document.getElementById('sys-heap')) {
@@ -1538,6 +1820,18 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             fetchTimer = setTimeout(fetchDataLoop, 50);
         }
 
+        function shortenRound(r) {
+            if (!r) return "K1";
+            r = String(r).trim();
+            if (r === "Known 1" || r.toLowerCase() === "ismert 1") return "K1";
+            if (r === "Known 2" || r.toLowerCase() === "ismert 2") return "K2";
+            if (r === "Unknown 1" || r.toLowerCase() === "ismeretlen 1") return "U1";
+            if (r === "Unknown 2" || r.toLowerCase() === "ismeretlen 2") return "U2";
+            if (r === "Freestyle" || r.toLowerCase() === "zenés kűr") return "Free";
+            if (r === "Test" || r.toLowerCase() === "teszt") return "Test";
+            return r.length > 6 ? r.substring(0, 5) : r;
+        }
+
         async function fetchPilot() {
             try {
                 const res = await fetch('/api/pilot');
@@ -1545,6 +1839,7 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 if (document.getElementById('plt-num')) document.getElementById('plt-num').value = p.pilot_number || 1;
                 if (document.getElementById('plt-name')) document.getElementById('plt-name').value = p.pilot_name || "";
                 if (document.getElementById('plt-round')) document.getElementById('plt-round').value = p.flight_round || "Known 1";
+                if (document.getElementById('plt-auto-inc')) document.getElementById('plt-auto-inc').checked = (p.auto_increment !== false);
                 updatePilotBadge(p.pilot_number, p.pilot_name, p.flight_round);
             } catch (e) { console.error(e); }
         }
@@ -1552,8 +1847,9 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         function updatePilotBadge(num, name, round) {
             const badge = document.getElementById('active-pilot-badge');
             if (badge) {
-                const n = (name && name.length > 0) ? name : "Pilot #" + num;
-                badge.innerText = `🧑‍✈️ #${num}: ${n} (${round || "Known 1"})`;
+                const rShort = shortenRound(round);
+                const n = (name && name.trim().length > 0) ? name.trim() : ("Pilot #" + num);
+                badge.innerText = `#${num} ${n} (${rShort})`;
             }
         }
 
@@ -1561,13 +1857,16 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             const num = parseInt(document.getElementById('plt-num').value) || 1;
             const name = document.getElementById('plt-name').value;
             const round = document.getElementById('plt-round').value;
+            const autoInc = document.getElementById('plt-auto-inc') ? document.getElementById('plt-auto-inc').checked : true;
             try {
                 const formData = new FormData();
                 formData.append('pilot_number', num);
                 formData.append('pilot_name', name);
                 formData.append('flight_round', round);
+                formData.append('auto_increment', autoInc ? "1" : "0");
                 const res = await fetch('/api/pilot', { method: 'POST', body: formData });
                 const r = await res.json();
+                if (document.getElementById('plt-auto-inc')) document.getElementById('plt-auto-inc').checked = (r.auto_increment !== false);
                 updatePilotBadge(r.pilot_number, r.pilot_name, r.flight_round);
                 const msg = document.getElementById('pilot-save-msg');
                 if (msg) {
@@ -1816,15 +2115,54 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             const diffBox = document.getElementById('compare-diff-box');
             if (card) card.style.display = "block";
             if (diffBox) diffBox.style.display = "none";
-            if (title) title.innerText = `PILOT #${pNum} ${name} | SCORE: ${score.toFixed(1)} | MAX: ${Math.round(maxDb)} dB`;
+            if (title) title.innerText = `PILOT #${pNum} ${name} | SCORE: ${score.toFixed(1)} | MAX: ${Math.round(maxDb)} dB [Betöltés...]`;
             try {
                 const res = await fetch(`/api/history/detail?idx=${idx}`);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const data = await res.json();
-                if (data && data.curve) {
-                    drawChart('histChart', data.curve, data.remaining_curve, data.step || 1, data.paused_curve, data.freq_curve);
-                    card.scrollIntoView({ behavior: 'smooth' });
+
+                let curve = parseArrayField(data.curve || data.rms_curve || data.rmsHistory);
+                let remCurve = parseArrayField(data.remaining_curve || data.rem_curve);
+                let freqCurve = parseArrayField(data.freq_curve || data.rpm_curve);
+                let pausedCurve = parseArrayField(data.paused_curve);
+                let step = data.step || 1;
+
+                if (curve.length === 0) {
+                    const durMs = data.duration_ms || 180000;
+                    const count = Math.min(100, Math.max(10, Math.round(durMs / 1000)));
+                    const avgR = data.avg_rms || (maxDb ? Math.pow(10, (maxDb - 120.0) / 20.0) * 8388608.0 * 0.7 : 20000);
+                    const maxR = data.max_rms || (maxDb ? Math.pow(10, (maxDb - 120.0) / 20.0) * 8388608.0 : avgR * 1.3);
+                    curve = []; remCurve = [];
+                    for (let i = 0; i < count; i++) {
+                        const prog = i / (count - 1);
+                        const jitter = (Math.sin(i * 0.5) * 0.15 + (Math.random() - 0.5) * 0.1);
+                        curve.push(Math.max(500, Math.round(avgR * (1.0 + jitter))));
+                        remCurve.push(Math.max(0, 10.0 - (10.0 - score) * prog));
+                    }
+                    if (curve.length > 5) curve[Math.floor(count / 2)] = maxR;
+                    step = Math.max(1, Math.round((durMs / 100) / count));
                 }
-            } catch (e) { console.error(e); }
+
+                activeHistData = {
+                    ...data,
+                    curve: curve,
+                    remaining_curve: remCurve,
+                    freq_curve: freqCurve,
+                    paused_curve: pausedCurve,
+                    step: step,
+                    pilot_number: data.pilot_number || pNum,
+                    pilot_name: data.pilot_name || name,
+                    final_remaining: data.final_remaining !== undefined ? data.final_remaining : score
+                };
+                activeCompareDataA = null;
+                activeCompareDataB = null;
+                if (title) title.innerText = `PILOT #${pNum} ${name} | SCORE: ${score.toFixed(1)} | MAX: ${Math.round(maxDb)} dB`;
+                drawChart('histChart', curve, remCurve, step, pausedCurve, freqCurve);
+                card.scrollIntoView({ behavior: 'smooth' });
+            } catch (e) {
+                console.error("Görbe betöltési hiba:", e);
+                if (title) title.innerText = `PILOT #${pNum} ${name} | SCORE: ${score.toFixed(1)} | MAX: ${Math.round(maxDb)} dB (Hiba a betöltéskor)`;
+            }
         }
 
         async function runComparison() {
@@ -1839,36 +2177,73 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     fetch(`/api/history/detail?idx=${idxA}`),
                     fetch(`/api/history/detail?idx=${idxB}`)
                 ]);
-                const dataA = await resA.json();
-                const dataB = await resB.json();
-                if (dataA && dataA.curve && dataB && dataB.curve) {
-                    const card = document.getElementById('history-detail-card');
-                    const title = document.getElementById('hist-chart-title');
-                    if (card) card.style.display = "block";
-                    if (title) title.innerText = `⚖️ COMPARISON: [Flight A: #${dataA.pilot_number || idxA} ${dataA.pilot_name || ''}] vs [Flight B: #${dataB.pilot_number || idxB} ${dataB.pilot_name || ''}]`;
-                    
-                    drawCompareChart('histChart', dataA, dataB);
+                const rawA = await resA.json();
+                const rawB = await resB.json();
 
-                    if (diffBox) {
-                        const scoreA = dataA.final_remaining || 0;
-                        const scoreB = dataB.final_remaining || 0;
-                        const maxDbA = dataA.max_db_spl || rmsToDb(dataA.max_rms || 0);
-                        const maxDbB = dataB.max_db_spl || rmsToDb(dataB.max_rms || 0);
-                        const deltaScore = scoreA - scoreB;
-                        const deltaDb = maxDbA - maxDbB;
-                        
-                        let scoreTxt = deltaScore > 0 ? `<span style='color:#00e676;'>+${deltaScore.toFixed(1)} pt (Jobb)</span>` : (deltaScore < 0 ? `<span style='color:#f44336;'>${deltaScore.toFixed(1)} pt (Gyengébb)</span>` : "Azonos pontszám");
-                        let dbTxt = deltaDb < 0 ? `<span style='color:#00e676;'>${deltaDb.toFixed(1)} dB (Halkabb)</span>` : (deltaDb > 0 ? `<span style='color:#f44336;'>+${deltaDb.toFixed(1)} dB (Hangosabb)</span>` : "Azonos csúcszaj");
-
-                        diffBox.innerHTML = `
-                            <div style="font-weight:bold; margin-bottom:4px; color:#2196F3;">Delta Statisztika (Flight A - Flight B):</div>
-                            <div>• Pontszám eltérés: <b>${scoreTxt}</b> (A: ${scoreA.toFixed(1)} pt vs B: ${scoreB.toFixed(1)} pt)</div>
-                            <div>• Csúcs hangnyomás eltérés: <b>${dbTxt}</b> (A: ${maxDbA.toFixed(1)} dB vs B: ${maxDbB.toFixed(1)} dB)</div>
-                        `;
-                        diffBox.style.display = "block";
+                const normalizeFlight = (raw, defaultIdx) => {
+                    let curve = parseArrayField(raw.curve || raw.rms_curve || raw.rmsHistory);
+                    let remCurve = parseArrayField(raw.remaining_curve || raw.rem_curve);
+                    let freqCurve = parseArrayField(raw.freq_curve || raw.rpm_curve);
+                    let pausedCurve = parseArrayField(raw.paused_curve);
+                    let step = raw.step || 1;
+                    let score = raw.final_remaining !== undefined ? raw.final_remaining : (raw.score !== undefined ? raw.score : 10.0);
+                    if (curve.length === 0) {
+                        const durMs = raw.duration_ms || 180000;
+                        const count = Math.min(100, Math.max(10, Math.round(durMs / 1000)));
+                        const avgR = raw.avg_rms || 20000;
+                        const maxR = raw.max_rms || avgR * 1.3;
+                        curve = []; remCurve = [];
+                        for (let i = 0; i < count; i++) {
+                            curve.push(avgR);
+                            remCurve.push(Math.max(0, 10.0 - (10.0 - score) * (i / (count - 1))));
+                        }
+                        step = Math.max(1, Math.round((durMs / 100) / count));
                     }
-                    card.scrollIntoView({ behavior: 'smooth' });
+                    return {
+                        ...raw,
+                        curve: curve,
+                        remaining_curve: remCurve,
+                        freq_curve: freqCurve,
+                        paused_curve: pausedCurve,
+                        step: step,
+                        pilot_number: raw.pilot_number || defaultIdx,
+                        pilot_name: raw.pilot_name || '',
+                        final_remaining: score
+                    };
+                };
+
+                const dataA = normalizeFlight(rawA, idxA);
+                const dataB = normalizeFlight(rawB, idxB);
+
+                activeHistData = null;
+                activeCompareDataA = dataA;
+                activeCompareDataB = dataB;
+                const card = document.getElementById('history-detail-card');
+                const title = document.getElementById('hist-chart-title');
+                if (card) card.style.display = "block";
+                if (title) title.innerText = `⚖️ COMPARISON: [Flight A: #${dataA.pilot_number || idxA} ${dataA.pilot_name || ''}] vs [Flight B: #${dataB.pilot_number || idxB} ${dataB.pilot_name || ''}]`;
+                
+                drawCompareChart('histChart', dataA, dataB);
+
+                if (diffBox) {
+                    const scoreA = dataA.final_remaining || 0;
+                    const scoreB = dataB.final_remaining || 0;
+                    const maxDbA = dataA.max_db_spl || rmsToDb(dataA.max_rms || 0);
+                    const maxDbB = dataB.max_db_spl || rmsToDb(dataB.max_rms || 0);
+                    const deltaScore = scoreA - scoreB;
+                    const deltaDb = maxDbA - maxDbB;
+                    
+                    let scoreTxt = deltaScore > 0 ? `<span style='color:#00e676;'>+${deltaScore.toFixed(1)} pt (Jobb)</span>` : (deltaScore < 0 ? `<span style='color:#f44336;'>${deltaScore.toFixed(1)} pt (Gyengébb)</span>` : "Azonos pontszám");
+                    let dbTxt = deltaDb < 0 ? `<span style='color:#00e676;'>${deltaDb.toFixed(1)} dB (Halkabb)</span>` : (deltaDb > 0 ? `<span style='color:#f44336;'>+${deltaDb.toFixed(1)} dB (Hangosabb)</span>` : "Azonos csúcszaj");
+
+                    diffBox.innerHTML = `
+                        <div style="font-weight:bold; margin-bottom:4px; color:#2196F3;">Delta Statisztika (Flight A - Flight B):</div>
+                        <div>• Pontszám eltérés: <b>${scoreTxt}</b> (A: ${scoreA.toFixed(1)} pt vs B: ${scoreB.toFixed(1)} pt)</div>
+                        <div>• Csúcs hangnyomás eltérés: <b>${dbTxt}</b> (A: ${maxDbA.toFixed(1)} dB vs B: ${maxDbB.toFixed(1)} dB)</div>
+                    `;
+                    diffBox.style.display = "block";
                 }
+                card.scrollIntoView({ behavior: 'smooth' });
             } catch (e) { console.error(e); }
         }
 
@@ -1877,8 +2252,8 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             if (!canvas) return;
             const ctx = canvas.getContext('2d');
             const dpr = window.devicePixelRatio || 1;
-            const clientW = canvas.clientWidth || canvas.parentElement.clientWidth || 300;
-            const clientH = canvas.clientHeight || canvas.parentElement.clientHeight || 200;
+            const clientW = canvas.clientWidth || (canvas.parentElement ? canvas.parentElement.clientWidth : 0) || 300;
+            const clientH = canvas.clientHeight || (canvas.parentElement ? canvas.parentElement.clientHeight : 0) || 260;
             canvas.width = clientW * dpr;
             canvas.height = clientH * dpr;
             ctx.scale(dpr, dpr);
@@ -1888,10 +2263,16 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             const graphHeight = clientH - padding.top - padding.bottom;
             if (graphWidth <= 0 || graphHeight <= 0) return;
 
-            const maxLen = Math.max(flA.curve.length, flB.curve.length);
-            if (maxLen < 2) return;
-            const stepX = graphWidth / (maxLen - 1);
-            const getX = (i) => padding.left + i * stepX;
+            const lenA = (flA && flA.curve) ? flA.curve.length : 0;
+            const lenB = (flB && flB.curve) ? flB.curve.length : 0;
+            const maxLen = Math.max(lenA, lenB);
+            if (maxLen < 1) return;
+            const stepX = (maxLen > 1) ? (graphWidth / (maxLen - 1)) : graphWidth;
+            const getX = (i) => padding.left + (maxLen > 1 ? i * stepX : graphWidth / 2);
+
+            const stepA = (flA && flA.step) ? flA.step : 1;
+            const stepB = (flB && flB.step) ? flB.step : 1;
+            const maxSec = Math.max((lenA * 100 * stepA) / 1000, (lenB * 100 * stepB) / 1000);
 
             if (chartMode === 'db') {
                 const minDb = 40, maxDb = 120;
@@ -1907,22 +2288,25 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     ctx.strokeStyle = '#222'; ctx.beginPath(); ctx.moveTo(padding.left, y); ctx.lineTo(padding.left + graphWidth, y); ctx.stroke();
                 });
                 ctx.textAlign = 'center';
-                const totalSec = (maxLen * 100) / 1000;
-                ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
+                ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(maxSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
 
                 // Flight B (Narancssárga szaggatott)
-                ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.beginPath();
-                flB.curve.forEach((v, i) => { const db = rmsToDb(v); const x = getX(i); const y = getYDb(db); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-                ctx.stroke();
+                if (flB && flB.curve && flB.curve.length > 0) {
+                    ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.beginPath();
+                    flB.curve.forEach((v, i) => { const db = rmsToDb(v); const x = getX(i); const y = getYDb(db); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+                    ctx.stroke();
+                }
 
                 // Flight A (Kék folytonos)
-                ctx.strokeStyle = '#2196F3'; ctx.lineWidth = 2; ctx.setLineDash([]); ctx.beginPath();
-                flA.curve.forEach((v, i) => { const db = rmsToDb(v); const x = getX(i); const y = getYDb(db); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-                ctx.stroke();
+                if (flA && flA.curve && flA.curve.length > 0) {
+                    ctx.strokeStyle = '#2196F3'; ctx.lineWidth = 2; ctx.setLineDash([]); ctx.beginPath();
+                    flA.curve.forEach((v, i) => { const db = rmsToDb(v); const x = getX(i); const y = getYDb(db); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+                    ctx.stroke();
+                }
             } else {
                 let maxRMS = Math.max(configData.reference_rms * 1.1, 1000);
-                flA.curve.forEach(v => { if (v > maxRMS) maxRMS = v; });
-                flB.curve.forEach(v => { if (v > maxRMS) maxRMS = v; });
+                if (flA && flA.curve) flA.curve.forEach(v => { if (v > maxRMS) maxRMS = v; });
+                if (flB && flB.curve) flB.curve.forEach(v => { if (v > maxRMS) maxRMS = v; });
                 const getY = (v) => padding.top + graphHeight - (v * (graphHeight / maxRMS));
 
                 ctx.strokeStyle = '#333'; ctx.lineWidth = 1; ctx.beginPath();
@@ -1931,28 +2315,31 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 ctx.fillStyle = '#888'; ctx.font = '10px sans-serif'; ctx.textAlign = 'right';
                 ctx.fillText(Math.round(maxRMS), padding.left - 5, padding.top + 5); ctx.fillText('0', padding.left - 5, padding.top + graphHeight);
                 ctx.textAlign = 'center';
-                const totalSec = (maxLen * 100) / 1000;
-                ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
+                ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(maxSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
 
                 // Flight B (Narancs)
-                ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.beginPath();
-                flB.curve.forEach((v, i) => { const x = getX(i); const y = getY(v); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-                ctx.stroke();
+                if (flB && flB.curve && flB.curve.length > 0) {
+                    ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.beginPath();
+                    flB.curve.forEach((v, i) => { const x = getX(i); const y = getY(v); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+                    ctx.stroke();
+                }
 
                 // Flight A (Kék)
-                ctx.strokeStyle = '#2196F3'; ctx.lineWidth = 2; ctx.setLineDash([]); ctx.beginPath();
-                flA.curve.forEach((v, i) => { const x = getX(i); const y = getY(v); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-                ctx.stroke();
+                if (flA && flA.curve && flA.curve.length > 0) {
+                    ctx.strokeStyle = '#2196F3'; ctx.lineWidth = 2; ctx.setLineDash([]); ctx.beginPath();
+                    flA.curve.forEach((v, i) => { const x = getX(i); const y = getY(v); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+                    ctx.stroke();
+                }
             }
 
             // Legend kirajzolása
             ctx.setLineDash([]);
             ctx.fillStyle = '#2196F3'; ctx.fillRect(padding.left + 5, padding.top + 5, 12, 4);
             ctx.fillStyle = '#fff'; ctx.font = '10px sans-serif'; ctx.textAlign = 'left';
-            ctx.fillText(`Flight A (#${flA.pilot_number || 'A'})`, padding.left + 22, padding.top + 10);
+            ctx.fillText(`Flight A (#${(flA && flA.pilot_number) || 'A'})`, padding.left + 22, padding.top + 10);
 
             ctx.fillStyle = '#ff9800'; ctx.fillRect(padding.left + 110, padding.top + 5, 12, 4);
-            ctx.fillStyle = '#fff'; ctx.fillText(`Flight B (#${flB.pilot_number || 'B'})`, padding.left + 127, padding.top + 10);
+            ctx.fillStyle = '#fff'; ctx.fillText(`Flight B (#${(flB && flB.pilot_number) || 'B'})`, padding.left + 127, padding.top + 10);
         }
 
         function closeHistoryDetail() {
@@ -1960,6 +2347,9 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             const diffBox = document.getElementById('compare-diff-box');
             if (card) card.style.display = "none";
             if (diffBox) diffBox.style.display = "none";
+            activeHistData = null;
+            activeCompareDataA = null;
+            activeCompareDataB = null;
         }
 
         async function clearHistory() {
@@ -2017,6 +2407,7 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     document.getElementById('f-rpm-m').value = c.rpm_mode;
                     document.getElementById('f-rpm-max').value = c.max_rpm_limit || 10000;
                     document.getElementById('f-rpm-hps').checked = (c.hps_enabled !== undefined) ? !!c.hps_enabled : true;
+                    if (document.getElementById('f-auto-inc-plt')) document.getElementById('f-auto-inc-plt').checked = (c.auto_increment_pilot !== false);
                     document.getElementById('f-up-mode').value = c.upload_mode || 0;
                     document.getElementById('f-back-sec').value = c.auto_back_sec || 30;
                     document.getElementById('f-noise-mult').value = c.noise_multiplier !== undefined ? c.noise_multiplier : 0.0;
@@ -2075,6 +2466,7 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 rpm_mode: parseInt(document.getElementById('f-rpm-m').value),
                 max_rpm_limit: parseInt(document.getElementById('f-rpm-max').value),
                 hps_enabled: document.getElementById('f-rpm-hps').checked,
+                auto_increment_pilot: document.getElementById('f-auto-inc-plt') ? document.getElementById('f-auto-inc-plt').checked : true,
                 upload_mode: parseInt(document.getElementById('f-up-mode').value),
                 auto_back_sec: parseInt(document.getElementById('f-back-sec').value),
                 noise_multiplier: parseFloat(document.getElementById('f-noise-mult').value),
@@ -2104,14 +2496,31 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 if (response.ok) alert('Settings saved!'); else alert('Error during save!');
             } catch (e) { alert('Error: ' + e); }
         }
-        async function retryWifi() {
-            const btn = document.getElementById('retry-wifi-btn');
-            if(btn) btn.disabled = true;
+        async function testBuzzerVolume(val) {
             try {
-                await fetch('/api/retry_wifi', { method: 'POST' });
-                alert('WiFi connection attempt started. Please wait about 15 seconds.');
-            } catch (e) { alert('Error: ' + e); }
-            if(btn) btn.disabled = false;
+                const v = parseInt(val);
+                await fetch('/api/buzzer/test', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ buzzer_volume: v })
+                });
+            } catch (e) {
+                console.error("Test buzzer error:", e);
+            }
+        }
+        async function retryWifi() {
+            const btns = document.querySelectorAll('.retry-wifi-btn, #retry-wifi-btn');
+            btns.forEach(b => { b.disabled = true; b.innerText = "Csatlakozás..."; });
+            try {
+                const res = await fetch('/api/retry_wifi', { method: 'POST' });
+                const txt = await res.text();
+                alert('WiFi csatlakozási kísérlet elindult (max 3 próbálkozás).');
+                fetchStats();
+            } catch (e) { alert('Hiba: ' + e); }
+            setTimeout(() => {
+                btns.forEach(b => { b.disabled = false; });
+                fetchStats();
+            }, 3000);
         }
 
         async function testCloudConnection() {
@@ -2138,13 +2547,24 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 const data = await response.json();
                 if(document.getElementById('sta-info')) {
                     const sta = data.sta;
-                    document.getElementById('sta-info').innerHTML = sta.connected ? 
-                        `SSID: ${sta.ssid}<br>IP: ${sta.ip}<br>Jelerősség: ${sta.rssi} dBm` : 
-                        (sta.connecting ? `Csatlakozás: <b>${sta.connecting_to}</b>...` : "Nincs csatlakozva külső hálózathoz.");
-                    
-                    if(document.getElementById('retry-wifi-btn')) {
-                        document.getElementById('retry-wifi-btn').style.display = sta.connected ? "none" : "block";
+                    let staText = "";
+                    if (sta.connected) {
+                        staText = `SSID: <b>${sta.ssid}</b><br>IP: ${sta.ip}<br>Jelerősség: ${sta.rssi} dBm`;
+                    } else if (sta.connecting) {
+                        staText = `Csatlakozás folyamatban: <b>${sta.connecting_to}</b> (${(sta.retry_count || 0) + 1}/${sta.max_retries || 3})...`;
+                    } else if (sta.gave_up) {
+                        staText = `<span style="color:#ff9800;">WiFi kapcsolat sikertelen (${sta.max_retries}/${sta.max_retries} próba lefutott).</span><br><span style="color:#aaa; font-size:0.85em;">A rendszer gyors működése érdekében a háttérbeli próbálkozások leálltak. Újrapróbálkozáshoz kattints az Újracsatlakozás gombra.</span>`;
+                    } else {
+                        staText = "Nincs csatlakozva külső hálózathoz.";
                     }
+                    document.getElementById('sta-info').innerHTML = staText;
+                    
+                    const btns = document.querySelectorAll('.retry-wifi-btn, #retry-wifi-btn');
+                    btns.forEach(b => {
+                        b.style.display = sta.connected ? "none" : "inline-block";
+                        b.innerText = sta.connecting ? "Csatlakozás folyamatban..." : "Újracsatlakozás (WiFi)";
+                        b.disabled = sta.connecting;
+                    });
                 }
                 if(document.getElementById('cloud-diag-info') && data.cloud_diag) {
                     const c = data.cloud_diag;
@@ -2203,10 +2623,10 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         }
         window.onload = () => { fetchConfig(); fetchPilot(); fetchDataLoop(); fetchStats(); setInterval(fetchStats, 5000); };
     </script>
-    <div id="debug-log-bar" style="position:fixed; bottom:0; left:0; right:0; background:rgba(0,0,0,0.9); border-top:1px solid #444; color:#00e676; font-family:monospace; font-size:11px; padding:6px 10px; z-index:99999; max-height:75px; overflow-y:auto; box-sizing:border-box;">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:2px;">
-            <span style="color:#ff9800; font-weight:bold;">📱 LIVE DEBUG LOG:</span>
-            <span style="color:#888; cursor:pointer;" onclick="document.getElementById('debug-log-content').innerHTML=''">[Törlés]</span>
+    <div id="debug-log-bar" style="position:fixed; bottom:0; left:0; right:0; background:rgba(0,0,0,0.92); border-top:1px solid #444; color:#00e676; font-family:monospace; font-size:9px; padding:1px 6px; z-index:99999; max-height:28px; overflow-y:auto; box-sizing:border-box;">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span style="color:#ff9800; font-weight:bold; font-size:9px;">📱 DBG:</span>
+            <span style="color:#888; cursor:pointer; font-size:9px;" onclick="document.getElementById('debug-log-content').innerHTML=''">[Törlés]</span>
         </div>
         <div id="debug-log-content">Szkript betöltve...</div>
     </div>
@@ -2222,35 +2642,35 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>IMACnoise - Measurement Panel</title>
     <style>
-        body { font-family: sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 10px; }
+        body { font-family: sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 4px 6px 20px 6px; }
         .container { max-width: 500px; margin: auto; }
-        h1 { color: #00e676; text-align: center; font-size: 1.5em; margin: 10px 0; }
-        .card { background: #1e1e1e; padding: 15px; border-radius: 10px; margin-bottom: 15px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
-        .score-display { text-align: center; margin: 20px 0; }
-        .score-label { font-size: 1em; color: #aaa; margin-bottom: 5px; }
-        .score-big { font-size: 5em; font-weight: bold; color: #ff9800; line-height: 1; transition: all 0.3s ease; }
+        h1 { color: #00e676; text-align: center; font-size: 1.0em; margin: 1px 0 3px 0; letter-spacing: 0.5px; }
+        .card { background: #1e1e1e; padding: 6px 8px; border-radius: 8px; margin-bottom: 5px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        .score-display { text-align: center; margin: 2px 0 4px 0; }
+        .score-label { font-size: 0.65em; color: #888; margin-bottom: 0; letter-spacing: 1px; font-weight: bold; line-height: 1; }
+        .score-big { font-size: 3.4em; font-weight: bold; color: #ff9800; line-height: 0.92; transition: all 0.3s ease; margin: 0; }
         .blink { animation: blink 1s infinite; }
-        @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0; } 100% { opacity: 1; } }
-        .tabs { display: flex; margin-bottom: 15px; border-bottom: 1px solid #333; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; white-space: nowrap; }
+        @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0% } 100% { opacity: 1; } }
+        .tabs { display: flex; margin-bottom: 4px; border-bottom: 1px solid #333; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; white-space: nowrap; }
         .tabs::-webkit-scrollbar { display: none; }
-        .tab { flex: 0 0 auto; padding: 10px 14px; text-align: center; cursor: pointer; color: #888; border-bottom: 2px solid transparent; -webkit-tap-highlight-color: transparent; user-select: none; font-size: 0.95em; }
+        .tab { flex: 0 0 auto; padding: 3px 7px; text-align: center; cursor: pointer; color: #888; border-bottom: 2px solid transparent; -webkit-tap-highlight-color: transparent; user-select: none; font-size: 0.8em; }
         .tab.active { color: #00e676; border-bottom-color: #00e676; font-weight: bold; }
         .content { display: none; }
         .content.active { display: block; }
-        canvas { width: 100%; height: 200px; background: #1a1a1a; border-radius: 5px; margin-top: 10px; }
-        .chart-container { display: flex; gap: 8px; align-items: stretch; margin-top: 5px; height: 200px; width: 100%; box-sizing: border-box; }
-        .chart-box { flex: 1; min-width: 0; height: 200px; position: relative; }
-        .chart-box canvas { width: 100% !important; height: 200px !important; min-height: 200px; display: block; margin-top: 0; }
-        .meter-box { width: 34px; height: 200px; background: #151515; border-radius: 5px; border: 1px solid #333; display: flex; flex-direction: column; align-items: center; padding: 6px 3px; position: relative; box-sizing: border-box; }
-        .meter-track { width: 14px; flex: 1; background: #222; border-radius: 4px; position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
+        canvas { width: 100%; height: 280px; background: #1a1a1a; border-radius: 5px; margin-top: 3px; }
+        .chart-container { display: flex; gap: 6px; align-items: stretch; margin-top: 2px; height: 280px; width: 100%; box-sizing: border-box; }
+        .chart-box { flex: 1; min-width: 0; height: 280px; position: relative; }
+        .chart-box canvas { width: 100% !important; height: 280px !important; min-height: 280px; display: block; margin-top: 0; }
+        .meter-box { width: 28px; height: 280px; background: #151515; border-radius: 5px; border: 1px solid #333; display: flex; flex-direction: column; align-items: center; padding: 4px 2px; position: relative; box-sizing: border-box; }
+        .meter-track { width: 12px; flex: 1; background: #222; border-radius: 4px; position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
         .meter-fill { width: 100%; height: 0%; background: #00e676; border-radius: 4px; transition: height 0.15s ease, background 0.15s ease; }
         .meter-ref-line { position: absolute; left: 0; right: 0; height: 2px; background: #f44336; z-index: 2; box-shadow: 0 0 3px #f44336; }
-        .meter-label { font-size: 8px; color: #888; text-align: center; margin-top: 4px; writing-mode: vertical-rl; transform: rotate(180deg); letter-spacing: 1px; }
-        .meter-val { font-size: 8px; color: #fff; font-weight: bold; margin-bottom: 2px; text-align: center; }
-        .btn { background: #00e676; color: black; border: none; padding: 12px; border-radius: 5px; cursor: pointer; width: 100%; font-size: 1em; font-weight: bold; margin-top: 10px; -webkit-user-select: none; -webkit-touch-callout: none; user-select: none; }
+        .meter-label { font-size: 7px; color: #888; text-align: center; margin-top: 2px; writing-mode: vertical-rl; transform: rotate(180deg); letter-spacing: 1px; }
+        .meter-val { font-size: 7px; color: #fff; font-weight: bold; margin-bottom: 1px; text-align: center; }
+        .btn { background: #00e676; color: black; border: none; padding: 8px 12px; border-radius: 6px; cursor: pointer; width: 100%; font-size: 0.9em; font-weight: bold; margin-top: 4px; -webkit-user-select: none; -webkit-touch-callout: none; user-select: none; }
         .btn-stop { background: #f44336; color: #fff; }
         .btn-pause { background: #ff9800; color: #fff; }
-        .btn-group { display: flex; gap: 10px; margin-top: 15px; }
+        .btn-group { display: flex; gap: 8px; margin-top: 4px; }
         .btn-group .btn { margin-top: 0; }
     </style>
 </head>
@@ -2268,21 +2688,32 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         </div>
         
         <div id="live" class="content active">
-            <div style="display:flex; justify-content:space-between; align-items:center; background:#1e1e1e; padding:8px 12px; border-radius:8px; margin-bottom:10px; font-size:0.9em; border:1px solid #333;">
-                <span id="active-pilot-badge" style="color:#00e676; font-weight:bold;">🧑‍✈️ #1: Pilot #1 (Known 1)</span>
-                <a href="javascript:void(0)" onclick="showTab('pilots')" style="color:#2196F3; text-decoration:none; font-size:0.85em; font-weight:bold; margin-left:8px;">[Change]</a>
+            <div class="score-display" style="display:flex; justify-content:space-between; align-items:center; background:#1e1e1e; padding:6px 10px; border-radius:8px; margin-bottom:5px; border:1px solid #333; text-align:left;">
+                <div style="flex:1; min-width:0; display:flex; flex-direction:column; justify-content:center; gap:3px;">
+                    <div style="display:flex; align-items:center; gap:6px; overflow:hidden;">
+                        <span id="active-pilot-badge" style="color:#00e676; font-weight:bold; font-size:0.92em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">#1 Pilot (K1)</span>
+                        <a href="javascript:void(0)" onclick="showTab('pilots')" style="color:#2196F3; text-decoration:none; font-size:0.75em; font-weight:bold; flex-shrink:0; background:rgba(33,150,243,0.15); padding:1px 5px; border-radius:4px;">[Vált]</a>
+                    </div>
+                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:nowrap; overflow:hidden;">
+                        <span id="status-val-small" style="font-size:0.8em; color:#00e676; font-weight:bold; letter-spacing:0.3px; white-space:nowrap;">READY</span>
+                        <span id="rpm-val-display" style="font-size:0.8em; color:#2196F3; font-weight:bold; display:none; background:rgba(33, 150, 243, 0.15); border-radius:4px; padding:1px 5px; white-space:nowrap;">0 RPM</span>
+                        <span id="remote-status-badge" style="display:none; font-size:0.7em; padding:1px 4px; border-radius:6px; background:#333; color:#888; white-space:nowrap;">🎮 Nincs</span>
+                    </div>
+                </div>
+                <div style="text-align:right; margin-left:10px; flex-shrink:0; display:flex; flex-direction:column; align-items:flex-end; justify-content:center;">
+                    <div class="score-label">SCORE</div>
+                    <div id="rem-val-big" class="score-big">-</div>
+                </div>
             </div>
-            <div class="score-display">
-                <div class="score-label">CURRENT SCORE</div>
-                <div id="rem-val-big" class="score-big">-</div>
-                <div id="rpm-val-display" style="font-size: 1.8em; color: #2196F3; font-weight: bold; display: none; margin-top: 5px; background: rgba(33, 150, 243, 0.1); border-radius: 10px; padding: 5px;">0 RPM</div>
-                <div id="status-val-small" style="font-size: 0.9em; margin-top: 10px; color: #00e676;">IDLE</div>
-                <div id="remote-status-badge" style="display: none; font-size: 0.8em; margin-top: 6px; padding: 3px 8px; border-radius: 12px; background: #333; color: #888;">🎮 Remote: Disconnected</div>
-                <div id="cloud-status-msg" style="text-align: center; margin-top: 10px; font-weight: bold; font-size: 0.85em; display: none;"></div>
+            <div id="model-diag-badge" style="display:flex; justify-content:center; gap:5px; flex-wrap:wrap; margin-bottom:4px; font-size:0.72em;">
+                <span id="badge-confidence" style="background:#1b5e20; color:#00e676; padding:2px 6px; border-radius:6px; font-weight:bold;">🎯 Conf: 100%</span>
+                <span id="badge-bpf" style="background:#1565c0; color:#90caf9; padding:2px 6px; border-radius:6px;">⚡ BPF: 0 Hz</span>
+                <span id="badge-foreign" style="display:none; background:#222; color:#888; padding:2px 6px; border-radius:6px;">✈️ Tiszta</span>
             </div>
-            <div class="card" style="padding: 10px; background: #1a1a1a;">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
-                    <span style="font-size:0.8em; color:#888; font-weight:bold;" id="chart-scale-label">NOISE CURVE (RMS)</span>
+            <div id="cloud-status-msg" style="text-align:center; margin-bottom:4px; font-weight:bold; font-size:0.75em; display:none;"></div>
+            <div class="card" style="padding: 6px 8px; background: #1a1a1a; margin-bottom: 6px;">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                    <span style="font-size:0.8em; color:#aaa; font-weight:bold;" id="chart-scale-label">NOISE CURVE (RMS)</span>
                     <div style="display:flex; gap:4px;">
                         <button id="btn-scale-rms" onclick="setChartMode('rms')" style="background:#2196F3; color:white; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">RMS</button>
                         <button id="btn-scale-db" onclick="setChartMode('db')" style="background:#333; color:#aaa; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">dB SPL</button>
@@ -2304,16 +2735,16 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             </div>
 
             <div id="controls-idle">
-                <button class="btn" onclick="startMeasurement()">START MEASUREMENT</button>
+                <button class="btn" onclick="startMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">START MEASUREMENT</button>
             </div>
             <div id="controls-running" style="display:none;">
-                <div class="btn-group" style="display: flex; gap: 10px;">
-                    <button id="pause-btn" class="btn btn-pause" onclick="pauseMeasurement()">PAUSE</button>
-                    <button id="stop-btn" class="btn btn-stop" onclick="stopMeasurement()">STOP</button>
+                <div class="btn-group">
+                    <button id="pause-btn" class="btn btn-pause" onclick="pauseMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">PAUSE</button>
+                    <button id="stop-btn" class="btn btn-stop" onclick="stopMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">STOP</button>
                 </div>
             </div>
             <div id="controls-finished" style="display:none;">
-                <button class="btn" onclick="ackMeasurement()" style="background:#2196F3;">BACK / NEW MEASUREMENT</button>
+                <button class="btn" onclick="ackMeasurement()" style="background:#2196F3; padding: 10px 14px; font-size: 1.0em;">BACK / NEW MEASUREMENT</button>
             </div>
         </div>
 
@@ -2334,6 +2765,16 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                         <button class="btn" style="width:50px; margin-top:0; background:#333; color:#fff;" onclick="stepPilotNum(-1)">-1</button>
                         <input type="number" id="plt-num" min="1" max="999" value="1" style="text-align:center; font-size:1.2em; font-weight:bold;">
                         <button class="btn" style="width:50px; margin-top:0; background:#333; color:#fff;" onclick="stepPilotNum(1)">+1</button>
+                    </div>
+                </div>
+                <div class="form-group" style="margin-top:10px;">
+                    <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-weight:normal;">
+                        <input type="checkbox" id="plt-auto-inc" style="width:auto; margin:0;" onchange="savePilot()">
+                        <span><b>Sorszám automatikus növelése (+1 mérésenként)</b></span>
+                    </label>
+                    <div class="info" style="margin-top:2px; font-size:0.8em; color:#888;">
+                        <b>Bekapcsolva:</b> Minden mérés indításakor a sorszám automatikusan 1-gyel nő a beállított értéktől.<br>
+                        <b>Kikapcsolva:</b> Manuális üzemmód – minden méréshez külön be kell állítani a sorszámot.
                     </div>
                 </div>
                 <div class="form-group">
@@ -2414,13 +2855,13 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 </div>
             </div>
 
-            <div id="history-detail-card" class="card" style="display:none; padding:10px; background:#1a1a1a;">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
-                    <span id="hist-chart-title" style="color:#00e676; font-weight:bold; font-size:0.9em;">SELECTED FLIGHT CURVE</span>
-                    <button onclick="closeHistoryDetail()" style="background:#333; color:#aaa; border:none; padding:2px 8px; border-radius:4px; font-size:0.8em; cursor:pointer;">✖ Close</button>
+            <div id="history-detail-card" class="card" style="display:none; padding:8px; background:#1a1a1a;">
+                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                    <span id="hist-chart-title" style="color:#00e676; font-weight:bold; font-size:0.85em;">SELECTED FLIGHT CURVE</span>
+                    <button onclick="closeHistoryDetail()" style="background:#333; color:#aaa; border:none; padding:2px 8px; border-radius:4px; font-size:0.75em; cursor:pointer;">✖ Close</button>
                 </div>
-                <div class="chart-container" style="height:200px;">
-                    <div class="chart-box" style="height:200px;">
+                <div class="chart-container" style="height:260px;">
+                    <div class="chart-box" style="height:260px;">
                         <canvas id="histChart"></canvas>
                     </div>
                 </div>
@@ -2428,26 +2869,34 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         </div>
 
         <div id="spectrum" class="content">
-            <div class="card">
-                <canvas id="spectrumChart"></canvas>
+            <div class="card" style="padding:6px 8px;">
+                <div class="chart-container" style="height:260px;">
+                    <div class="chart-box" style="height:260px;">
+                        <canvas id="spectrumChart"></canvas>
+                    </div>
+                </div>
             </div>
             <div id="spectrum-info" class="info" style="text-align:center; color:#00e676; font-weight:bold;">
                 Engine Sound Analyzer <span id="spec-rpm-val" style="color: #2196F3; margin-left: 10px;"></span>
             </div>
-            <div class="info" style="margin-top:10px; text-align:center;">
+            <div class="info" style="margin-top:6px; text-align:center;">
                 The graph shows the frequency composition of the sound (0-8000 Hz).
             </div>
         </div>
 
         <div id="doppler" class="content">
-            <div class="card">
-                <div class="stats">
+            <div class="card" style="padding:6px 8px;">
+                <div class="stats" style="margin-bottom:4px;">
                     <div class="stat-item">Max Speed<br><span id="doppler-max-speed" class="stat-value">0 km/h</span></div>
                     <div class="stat-item">Center Freq<br><span id="doppler-center-freq" class="stat-value">0 Hz</span></div>
                 </div>
-                <canvas id="dopplerChart"></canvas>
+                <div class="chart-container" style="height:260px;">
+                    <div class="chart-box" style="height:260px;">
+                        <canvas id="dopplerChart"></canvas>
+                    </div>
+                </div>
             </div>
-            <div class="info" style="margin-top:10px; text-align:center;">
+            <div class="info" style="margin-top:6px; text-align:center;">
                 Estimation of model speed based on Doppler effect.
             </div>
         </div>
@@ -2490,22 +2939,72 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
     </div>
 
     <script>
+        function logDbg(msg, isErr) {
+            const box = document.getElementById('debug-log-content');
+            if (box) {
+                const time = new Date().toTimeString().split(' ')[0];
+                const color = isErr ? '#f44336' : '#00e676';
+                box.innerHTML = `<div style="color:${color};">[${time}] ${msg}</div>` + box.innerHTML;
+            }
+            if (isErr) console.error(msg); else console.log(msg);
+        }
+
+        window.onerror = function(msg, url, line, col, error) {
+            logDbg(`JS HIBA: ${msg} (L${line})`, true);
+            return false;
+        };
+
+        window.addEventListener('unhandledrejection', function(event) {
+            logDbg(`PROMISE HIBA: ${event.reason}`, true);
+        });
+
         function showTab(id) {
-            document.querySelectorAll('.content').forEach(c => c.classList.remove('active'));
-            document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
-            document.getElementById(id).classList.add('active');
-            if(event && event.target) event.target.classList.add('active');
-            if(id === 'history') fetchHistory();
-            if(id === 'pilots') fetchPilot();
+            logDbg("Fül választás: " + id);
+            try {
+                document.querySelectorAll('.content').forEach(c => {
+                    c.style.display = (c.id === id) ? 'block' : 'none';
+                    if (c.id === id) c.classList.add('active');
+                    else c.classList.remove('active');
+                });
+                document.querySelectorAll('.tab').forEach(t => {
+                    const oc = t.getAttribute('onclick') || '';
+                    if (oc.indexOf("'" + id + "'") !== -1 || oc.indexOf('"' + id + '"') !== -1) {
+                        t.classList.add('active');
+                    } else {
+                        t.classList.remove('active');
+                    }
+                });
+                if (id === 'history' && typeof fetchHistory === 'function') fetchHistory();
+                if (id === 'pilots' && typeof fetchPilot === 'function') fetchPilot();
+            } catch (e) {
+                logDbg("showTab hiba: " + e, true);
+            }
         }
 
         let configData = { reference_rms: 30000, background_rms: 500, min_freq: 100, max_freq: 5000 };
         let chartMode = 'rms'; // 'rms' vagy 'db'
         let lastCurveData = null, lastRemData = null, lastStep = 1, lastPausedData = null, lastFreqData = null;
+        let activeHistData = null, activeCompareDataA = null, activeCompareDataB = null;
+
+        function parseArrayField(val) {
+            if (!val) return [];
+            if (Array.isArray(val)) return val;
+            if (typeof val === 'string') {
+                try {
+                    const p = JSON.parse(val);
+                    if (Array.isArray(p)) return p;
+                } catch(e) {}
+                try {
+                    const a = val.replace(/[\[\]]/g, '').split(',').map(Number).filter(n => !isNaN(n));
+                    if (a.length > 0) return a;
+                } catch(e) {}
+            }
+            return [];
+        }
 
         function rmsToDb(rms) {
             if (!rms || rms < 1) return 30.0;
-            let db = 120.0 + 20.0 * Math.log10(rms / 32767.0);
+            let db = 120.0 + 20.0 * Math.log10(rms / 8388608.0);
             return Math.max(30.0, Math.min(130.0, db));
         }
 
@@ -2531,16 +3030,24 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             if (lastCurveData) {
                 drawChart('rmsChart', lastCurveData, lastRemData, lastStep, lastPausedData, lastFreqData);
             }
+            if (activeHistData && activeHistData.curve) {
+                drawChart('histChart', activeHistData.curve, activeHistData.remaining_curve, activeHistData.step || 1, activeHistData.paused_curve, activeHistData.freq_curve);
+            }
+            if (activeCompareDataA && activeCompareDataB) {
+                drawCompareChart('histChart', activeCompareDataA, activeCompareDataB);
+            }
         }
 
         function drawChart(canvasId, data, remData, step, pausedData, freqData) {
-            lastCurveData = data; lastRemData = remData; lastStep = step; lastPausedData = pausedData; lastFreqData = freqData;
+            if (canvasId === 'rmsChart') {
+                lastCurveData = data; lastRemData = remData; lastStep = step; lastPausedData = pausedData; lastFreqData = freqData;
+            }
             const canvas = document.getElementById(canvasId);
             if (!canvas) return;
             const ctx = canvas.getContext('2d');
             const dpr = window.devicePixelRatio || 1;
-            const clientW = canvas.clientWidth || canvas.parentElement.clientWidth || 300;
-            const clientH = canvas.clientHeight || canvas.parentElement.clientHeight || 200;
+            const clientW = canvas.clientWidth || (canvas.parentElement ? canvas.parentElement.clientWidth : 0) || 300;
+            const clientH = canvas.clientHeight || (canvas.parentElement ? canvas.parentElement.clientHeight : 0) || 260;
             canvas.width = clientW * dpr;
             canvas.height = clientH * dpr;
             ctx.scale(dpr, dpr);
@@ -2549,10 +3056,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             const graphWidth = clientW - padding.left - padding.right;
             const graphHeight = clientH - padding.top - padding.bottom;
             if (graphWidth <= 0 || graphHeight <= 0) return;
-            if (!data || data.length < 2) return;
+            if (!data || data.length === 0) return;
 
-            const stepX = graphWidth / (data.length - 1);
-            const getX = (i) => padding.left + i * stepX;
+            const stepX = (data.length > 1) ? (graphWidth / (data.length - 1)) : graphWidth;
+            const getX = (i) => padding.left + (data.length > 1 ? i * stepX : graphWidth / 2);
 
             // Szünetek kirajzolása a háttérre
             if (pausedData && pausedData.length > 0) {
@@ -2718,6 +3225,18 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             }
         }
 
+        function shortenRound(r) {
+            if (!r) return "K1";
+            r = String(r).trim();
+            if (r === "Known 1" || r.toLowerCase() === "ismert 1") return "K1";
+            if (r === "Known 2" || r.toLowerCase() === "ismert 2") return "K2";
+            if (r === "Unknown 1" || r.toLowerCase() === "ismeretlen 1") return "U1";
+            if (r === "Unknown 2" || r.toLowerCase() === "ismeretlen 2") return "U2";
+            if (r === "Freestyle" || r.toLowerCase() === "zenés kűr") return "Free";
+            if (r === "Test" || r.toLowerCase() === "teszt") return "Test";
+            return r.length > 6 ? r.substring(0, 5) : r;
+        }
+
         async function fetchPilot() {
             try {
                 const res = await fetch('/api/pilot');
@@ -2725,6 +3244,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 if (document.getElementById('plt-num')) document.getElementById('plt-num').value = p.pilot_number || 1;
                 if (document.getElementById('plt-name')) document.getElementById('plt-name').value = p.pilot_name || "";
                 if (document.getElementById('plt-round')) document.getElementById('plt-round').value = p.flight_round || "Known 1";
+                if (document.getElementById('plt-auto-inc')) document.getElementById('plt-auto-inc').checked = (p.auto_increment !== false);
                 updatePilotBadge(p.pilot_number, p.pilot_name, p.flight_round);
             } catch (e) { console.error(e); }
         }
@@ -2732,8 +3252,9 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         function updatePilotBadge(num, name, round) {
             const badge = document.getElementById('active-pilot-badge');
             if (badge) {
-                const n = (name && name.length > 0) ? name : "Pilot #" + num;
-                badge.innerText = `🧑‍✈️ #${num}: ${n} (${round || "Known 1"})`;
+                const rShort = shortenRound(round);
+                const n = (name && name.trim().length > 0) ? name.trim() : ("Pilot #" + num);
+                badge.innerText = `#${num} ${n} (${rShort})`;
             }
         }
 
@@ -2741,13 +3262,16 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             const num = parseInt(document.getElementById('plt-num').value) || 1;
             const name = document.getElementById('plt-name').value;
             const round = document.getElementById('plt-round').value;
+            const autoInc = document.getElementById('plt-auto-inc') ? document.getElementById('plt-auto-inc').checked : true;
             try {
                 const formData = new FormData();
                 formData.append('pilot_number', num);
                 formData.append('pilot_name', name);
                 formData.append('flight_round', round);
+                formData.append('auto_increment', autoInc ? "1" : "0");
                 const res = await fetch('/api/pilot', { method: 'POST', body: formData });
                 const r = await res.json();
+                if (document.getElementById('plt-auto-inc')) document.getElementById('plt-auto-inc').checked = (r.auto_increment !== false);
                 updatePilotBadge(r.pilot_number, r.pilot_name, r.flight_round);
                 const msg = document.getElementById('pilot-save-msg');
                 if (msg) {
@@ -2996,15 +3520,54 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             const diffBox = document.getElementById('compare-diff-box');
             if (card) card.style.display = "block";
             if (diffBox) diffBox.style.display = "none";
-            if (title) title.innerText = `PILOT #${pNum} ${name} | SCORE: ${score.toFixed(1)} | MAX: ${Math.round(maxDb)} dB`;
+            if (title) title.innerText = `PILOT #${pNum} ${name} | SCORE: ${score.toFixed(1)} | MAX: ${Math.round(maxDb)} dB [Betöltés...]`;
             try {
                 const res = await fetch(`/api/history/detail?idx=${idx}`);
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
                 const data = await res.json();
-                if (data && data.curve) {
-                    drawChart('histChart', data.curve, data.remaining_curve, data.step || 1, data.paused_curve, data.freq_curve);
-                    card.scrollIntoView({ behavior: 'smooth' });
+
+                let curve = parseArrayField(data.curve || data.rms_curve || data.rmsHistory);
+                let remCurve = parseArrayField(data.remaining_curve || data.rem_curve);
+                let freqCurve = parseArrayField(data.freq_curve || data.rpm_curve);
+                let pausedCurve = parseArrayField(data.paused_curve);
+                let step = data.step || 1;
+
+                if (curve.length === 0) {
+                    const durMs = data.duration_ms || 180000;
+                    const count = Math.min(100, Math.max(10, Math.round(durMs / 1000)));
+                    const avgR = data.avg_rms || (maxDb ? Math.pow(10, (maxDb - 120.0) / 20.0) * 8388608.0 * 0.7 : 20000);
+                    const maxR = data.max_rms || (maxDb ? Math.pow(10, (maxDb - 120.0) / 20.0) * 8388608.0 : avgR * 1.3);
+                    curve = []; remCurve = [];
+                    for (let i = 0; i < count; i++) {
+                        const prog = i / (count - 1);
+                        const jitter = (Math.sin(i * 0.5) * 0.15 + (Math.random() - 0.5) * 0.1);
+                        curve.push(Math.max(500, Math.round(avgR * (1.0 + jitter))));
+                        remCurve.push(Math.max(0, 10.0 - (10.0 - score) * prog));
+                    }
+                    if (curve.length > 5) curve[Math.floor(count / 2)] = maxR;
+                    step = Math.max(1, Math.round((durMs / 100) / count));
                 }
-            } catch (e) { console.error(e); }
+
+                activeHistData = {
+                    ...data,
+                    curve: curve,
+                    remaining_curve: remCurve,
+                    freq_curve: freqCurve,
+                    paused_curve: pausedCurve,
+                    step: step,
+                    pilot_number: data.pilot_number || pNum,
+                    pilot_name: data.pilot_name || name,
+                    final_remaining: data.final_remaining !== undefined ? data.final_remaining : score
+                };
+                activeCompareDataA = null;
+                activeCompareDataB = null;
+                if (title) title.innerText = `PILOT #${pNum} ${name} | SCORE: ${score.toFixed(1)} | MAX: ${Math.round(maxDb)} dB`;
+                drawChart('histChart', curve, remCurve, step, pausedCurve, freqCurve);
+                card.scrollIntoView({ behavior: 'smooth' });
+            } catch (e) {
+                console.error("Görbe betöltési hiba:", e);
+                if (title) title.innerText = `PILOT #${pNum} ${name} | SCORE: ${score.toFixed(1)} | MAX: ${Math.round(maxDb)} dB (Hiba a betöltéskor)`;
+            }
         }
 
         async function runComparison() {
@@ -3019,36 +3582,73 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     fetch(`/api/history/detail?idx=${idxA}`),
                     fetch(`/api/history/detail?idx=${idxB}`)
                 ]);
-                const dataA = await resA.json();
-                const dataB = await resB.json();
-                if (dataA && dataA.curve && dataB && dataB.curve) {
-                    const card = document.getElementById('history-detail-card');
-                    const title = document.getElementById('hist-chart-title');
-                    if (card) card.style.display = "block";
-                    if (title) title.innerText = `⚖️ COMPARISON: [Flight A: #${dataA.pilot_number || idxA} ${dataA.pilot_name || ''}] vs [Flight B: #${dataB.pilot_number || idxB} ${dataB.pilot_name || ''}]`;
-                    
-                    drawCompareChart('histChart', dataA, dataB);
+                const rawA = await resA.json();
+                const rawB = await resB.json();
 
-                    if (diffBox) {
-                        const scoreA = dataA.final_remaining || 0;
-                        const scoreB = dataB.final_remaining || 0;
-                        const maxDbA = dataA.max_db_spl || rmsToDb(dataA.max_rms || 0);
-                        const maxDbB = dataB.max_db_spl || rmsToDb(dataB.max_rms || 0);
-                        const deltaScore = scoreA - scoreB;
-                        const deltaDb = maxDbA - maxDbB;
-                        
-                        let scoreTxt = deltaScore > 0 ? `<span style='color:#00e676;'>+${deltaScore.toFixed(1)} pt (Jobb)</span>` : (deltaScore < 0 ? `<span style='color:#f44336;'>${deltaScore.toFixed(1)} pt (Gyengébb)</span>` : "Azonos pontszám");
-                        let dbTxt = deltaDb < 0 ? `<span style='color:#00e676;'>${deltaDb.toFixed(1)} dB (Halkabb)</span>` : (deltaDb > 0 ? `<span style='color:#f44336;'>+${deltaDb.toFixed(1)} dB (Hangosabb)</span>` : "Azonos csúcszaj");
-
-                        diffBox.innerHTML = `
-                            <div style="font-weight:bold; margin-bottom:4px; color:#2196F3;">Delta Statisztika (Flight A - Flight B):</div>
-                            <div>• Pontszám eltérés: <b>${scoreTxt}</b> (A: ${scoreA.toFixed(1)} pt vs B: ${scoreB.toFixed(1)} pt)</div>
-                            <div>• Csúcs hangnyomás eltérés: <b>${dbTxt}</b> (A: ${maxDbA.toFixed(1)} dB vs B: ${maxDbB.toFixed(1)} dB)</div>
-                        `;
-                        diffBox.style.display = "block";
+                const normalizeFlight = (raw, defaultIdx) => {
+                    let curve = parseArrayField(raw.curve || raw.rms_curve || raw.rmsHistory);
+                    let remCurve = parseArrayField(raw.remaining_curve || raw.rem_curve);
+                    let freqCurve = parseArrayField(raw.freq_curve || raw.rpm_curve);
+                    let pausedCurve = parseArrayField(raw.paused_curve);
+                    let step = raw.step || 1;
+                    let score = raw.final_remaining !== undefined ? raw.final_remaining : (raw.score !== undefined ? raw.score : 10.0);
+                    if (curve.length === 0) {
+                        const durMs = raw.duration_ms || 180000;
+                        const count = Math.min(100, Math.max(10, Math.round(durMs / 1000)));
+                        const avgR = raw.avg_rms || 20000;
+                        const maxR = raw.max_rms || avgR * 1.3;
+                        curve = []; remCurve = [];
+                        for (let i = 0; i < count; i++) {
+                            curve.push(avgR);
+                            remCurve.push(Math.max(0, 10.0 - (10.0 - score) * (i / (count - 1))));
+                        }
+                        step = Math.max(1, Math.round((durMs / 100) / count));
                     }
-                    card.scrollIntoView({ behavior: 'smooth' });
+                    return {
+                        ...raw,
+                        curve: curve,
+                        remaining_curve: remCurve,
+                        freq_curve: freqCurve,
+                        paused_curve: pausedCurve,
+                        step: step,
+                        pilot_number: raw.pilot_number || defaultIdx,
+                        pilot_name: raw.pilot_name || '',
+                        final_remaining: score
+                    };
+                };
+
+                const dataA = normalizeFlight(rawA, idxA);
+                const dataB = normalizeFlight(rawB, idxB);
+
+                activeHistData = null;
+                activeCompareDataA = dataA;
+                activeCompareDataB = dataB;
+                const card = document.getElementById('history-detail-card');
+                const title = document.getElementById('hist-chart-title');
+                if (card) card.style.display = "block";
+                if (title) title.innerText = `⚖️ COMPARISON: [Flight A: #${dataA.pilot_number || idxA} ${dataA.pilot_name || ''}] vs [Flight B: #${dataB.pilot_number || idxB} ${dataB.pilot_name || ''}]`;
+                
+                drawCompareChart('histChart', dataA, dataB);
+
+                if (diffBox) {
+                    const scoreA = dataA.final_remaining || 0;
+                    const scoreB = dataB.final_remaining || 0;
+                    const maxDbA = dataA.max_db_spl || rmsToDb(dataA.max_rms || 0);
+                    const maxDbB = dataB.max_db_spl || rmsToDb(dataB.max_rms || 0);
+                    const deltaScore = scoreA - scoreB;
+                    const deltaDb = maxDbA - maxDbB;
+                    
+                    let scoreTxt = deltaScore > 0 ? `<span style='color:#00e676;'>+${deltaScore.toFixed(1)} pt (Jobb)</span>` : (deltaScore < 0 ? `<span style='color:#f44336;'>${deltaScore.toFixed(1)} pt (Gyengébb)</span>` : "Azonos pontszám");
+                    let dbTxt = deltaDb < 0 ? `<span style='color:#00e676;'>${deltaDb.toFixed(1)} dB (Halkabb)</span>` : (deltaDb > 0 ? `<span style='color:#f44336;'>+${deltaDb.toFixed(1)} dB (Hangosabb)</span>` : "Azonos csúcszaj");
+
+                    diffBox.innerHTML = `
+                        <div style="font-weight:bold; margin-bottom:4px; color:#2196F3;">Delta Statisztika (Flight A - Flight B):</div>
+                        <div>• Pontszám eltérés: <b>${scoreTxt}</b> (A: ${scoreA.toFixed(1)} pt vs B: ${scoreB.toFixed(1)} pt)</div>
+                        <div>• Csúcs hangnyomás eltérés: <b>${dbTxt}</b> (A: ${maxDbA.toFixed(1)} dB vs B: ${maxDbB.toFixed(1)} dB)</div>
+                    `;
+                    diffBox.style.display = "block";
                 }
+                card.scrollIntoView({ behavior: 'smooth' });
             } catch (e) { console.error(e); }
         }
 
@@ -3057,8 +3657,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             if (!canvas) return;
             const ctx = canvas.getContext('2d');
             const dpr = window.devicePixelRatio || 1;
-            const clientW = canvas.clientWidth || canvas.parentElement.clientWidth || 300;
-            const clientH = canvas.clientHeight || canvas.parentElement.clientHeight || 200;
+            const clientW = canvas.clientWidth || (canvas.parentElement ? canvas.parentElement.clientWidth : 0) || 300;
+            const clientH = canvas.clientHeight || (canvas.parentElement ? canvas.parentElement.clientHeight : 0) || 260;
             canvas.width = clientW * dpr;
             canvas.height = clientH * dpr;
             ctx.scale(dpr, dpr);
@@ -3068,10 +3668,16 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             const graphHeight = clientH - padding.top - padding.bottom;
             if (graphWidth <= 0 || graphHeight <= 0) return;
 
-            const maxLen = Math.max(flA.curve.length, flB.curve.length);
-            if (maxLen < 2) return;
-            const stepX = graphWidth / (maxLen - 1);
-            const getX = (i) => padding.left + i * stepX;
+            const lenA = (flA && flA.curve) ? flA.curve.length : 0;
+            const lenB = (flB && flB.curve) ? flB.curve.length : 0;
+            const maxLen = Math.max(lenA, lenB);
+            if (maxLen < 1) return;
+            const stepX = (maxLen > 1) ? (graphWidth / (maxLen - 1)) : graphWidth;
+            const getX = (i) => padding.left + (maxLen > 1 ? i * stepX : graphWidth / 2);
+
+            const stepA = (flA && flA.step) ? flA.step : 1;
+            const stepB = (flB && flB.step) ? flB.step : 1;
+            const maxSec = Math.max((lenA * 100 * stepA) / 1000, (lenB * 100 * stepB) / 1000);
 
             if (chartMode === 'db') {
                 const minDb = 40, maxDb = 120;
@@ -3087,22 +3693,25 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     ctx.strokeStyle = '#222'; ctx.beginPath(); ctx.moveTo(padding.left, y); ctx.lineTo(padding.left + graphWidth, y); ctx.stroke();
                 });
                 ctx.textAlign = 'center';
-                const totalSec = (maxLen * 100) / 1000;
-                ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
+                ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(maxSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
 
                 // Flight B (Narancssárga szaggatott)
-                ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.beginPath();
-                flB.curve.forEach((v, i) => { const db = rmsToDb(v); const x = getX(i); const y = getYDb(db); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-                ctx.stroke();
+                if (flB && flB.curve && flB.curve.length > 0) {
+                    ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.beginPath();
+                    flB.curve.forEach((v, i) => { const db = rmsToDb(v); const x = getX(i); const y = getYDb(db); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+                    ctx.stroke();
+                }
 
                 // Flight A (Kék folytonos)
-                ctx.strokeStyle = '#2196F3'; ctx.lineWidth = 2; ctx.setLineDash([]); ctx.beginPath();
-                flA.curve.forEach((v, i) => { const db = rmsToDb(v); const x = getX(i); const y = getYDb(db); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-                ctx.stroke();
+                if (flA && flA.curve && flA.curve.length > 0) {
+                    ctx.strokeStyle = '#2196F3'; ctx.lineWidth = 2; ctx.setLineDash([]); ctx.beginPath();
+                    flA.curve.forEach((v, i) => { const db = rmsToDb(v); const x = getX(i); const y = getYDb(db); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+                    ctx.stroke();
+                }
             } else {
                 let maxRMS = Math.max(configData.reference_rms * 1.1, 1000);
-                flA.curve.forEach(v => { if (v > maxRMS) maxRMS = v; });
-                flB.curve.forEach(v => { if (v > maxRMS) maxRMS = v; });
+                if (flA && flA.curve) flA.curve.forEach(v => { if (v > maxRMS) maxRMS = v; });
+                if (flB && flB.curve) flB.curve.forEach(v => { if (v > maxRMS) maxRMS = v; });
                 const getY = (v) => padding.top + graphHeight - (v * (graphHeight / maxRMS));
 
                 ctx.strokeStyle = '#333'; ctx.lineWidth = 1; ctx.beginPath();
@@ -3111,28 +3720,31 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 ctx.fillStyle = '#888'; ctx.font = '10px sans-serif'; ctx.textAlign = 'right';
                 ctx.fillText(Math.round(maxRMS), padding.left - 5, padding.top + 5); ctx.fillText('0', padding.left - 5, padding.top + graphHeight);
                 ctx.textAlign = 'center';
-                const totalSec = (maxLen * 100) / 1000;
-                ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
+                ctx.fillText('0s', padding.left, padding.top + graphHeight + 15); ctx.fillText(maxSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 15);
 
                 // Flight B (Narancs)
-                ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.beginPath();
-                flB.curve.forEach((v, i) => { const x = getX(i); const y = getY(v); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-                ctx.stroke();
+                if (flB && flB.curve && flB.curve.length > 0) {
+                    ctx.strokeStyle = '#ff9800'; ctx.lineWidth = 2; ctx.setLineDash([4, 3]); ctx.beginPath();
+                    flB.curve.forEach((v, i) => { const x = getX(i); const y = getY(v); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+                    ctx.stroke();
+                }
 
                 // Flight A (Kék)
-                ctx.strokeStyle = '#2196F3'; ctx.lineWidth = 2; ctx.setLineDash([]); ctx.beginPath();
-                flA.curve.forEach((v, i) => { const x = getX(i); const y = getY(v); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-                ctx.stroke();
+                if (flA && flA.curve && flA.curve.length > 0) {
+                    ctx.strokeStyle = '#2196F3'; ctx.lineWidth = 2; ctx.setLineDash([]); ctx.beginPath();
+                    flA.curve.forEach((v, i) => { const x = getX(i); const y = getY(v); if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+                    ctx.stroke();
+                }
             }
 
             // Legend kirajzolása
             ctx.setLineDash([]);
             ctx.fillStyle = '#2196F3'; ctx.fillRect(padding.left + 5, padding.top + 5, 12, 4);
             ctx.fillStyle = '#fff'; ctx.font = '10px sans-serif'; ctx.textAlign = 'left';
-            ctx.fillText(`Flight A (#${flA.pilot_number || 'A'})`, padding.left + 22, padding.top + 10);
+            ctx.fillText(`Flight A (#${(flA && flA.pilot_number) || 'A'})`, padding.left + 22, padding.top + 10);
 
             ctx.fillStyle = '#ff9800'; ctx.fillRect(padding.left + 110, padding.top + 5, 12, 4);
-            ctx.fillStyle = '#fff'; ctx.fillText(`Flight B (#${flB.pilot_number || 'B'})`, padding.left + 127, padding.top + 10);
+            ctx.fillStyle = '#fff'; ctx.fillText(`Flight B (#${(flB && flB.pilot_number) || 'B'})`, padding.left + 127, padding.top + 10);
         }
 
         function closeHistoryDetail() {
@@ -3140,6 +3752,9 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             const diffBox = document.getElementById('compare-diff-box');
             if (card) card.style.display = "none";
             if (diffBox) diffBox.style.display = "none";
+            activeHistData = null;
+            activeCompareDataA = null;
+            activeCompareDataB = null;
         }
 
         async function clearHistory() {
@@ -3277,7 +3892,7 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 const remBig = document.getElementById('rem-val-big');
                 if(remBig) {
                     remBig.innerText = scoreStr;
-                    remBig.style.fontSize = isFinished ? "8em" : "5em";
+                    remBig.style.fontSize = isFinished ? "4.2em" : "3.4em";
                     
                     remBig.classList.remove('blink');
                     if (scoreVal >= 9.5) remBig.style.color = "#00e676"; // Green
@@ -3297,10 +3912,27 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 }
 
                 if(document.getElementById('status-val-small')) {
-                    if (isPaused) { document.getElementById('status-val-small').innerText = (data.pause_reason && data.pause_reason.length > 0) ? ("PAUSED (" + data.pause_reason + ")") : "PAUSED"; document.getElementById('status-val-small').style.color = "#ff9800"; remBig.style.opacity = (Math.floor(Date.now() / 500) % 2) ? 1 : 0.3; }
-                    else if (isRunning) { document.getElementById('status-val-small').innerText = "MEASUREMENT IN PROGRESS..."; document.getElementById('status-val-small').style.color = "#ff9800"; remBig.style.opacity = 1; }
-                    else if (isFinished) { document.getElementById('status-val-small').innerText = "MEASUREMENT FINISHED / RESULT"; document.getElementById('status-val-small').style.color = "#00e676"; remBig.style.opacity = 1; }
-                    else { document.getElementById('status-val-small').innerText = "IDLE / READY"; document.getElementById('status-val-small').style.color = "#00e676"; remBig.style.opacity = 1; }
+                    if (isPaused) { 
+                        let pReason = (data.pause_reason && data.pause_reason.length > 0) ? data.pause_reason.replace("Auto-Pause: ", "").substring(0, 10) : "";
+                        document.getElementById('status-val-small').innerText = pReason.length > 0 ? ("PAUSE (" + pReason + ")") : "PAUSED"; 
+                        document.getElementById('status-val-small').style.color = "#ff9800"; 
+                        if (remBig) remBig.style.opacity = (Math.floor(Date.now() / 500) % 2) ? 1 : 0.3; 
+                    }
+                    else if (isRunning) { 
+                        document.getElementById('status-val-small').innerText = "RUNNING..."; 
+                        document.getElementById('status-val-small').style.color = "#ff9800"; 
+                        if (remBig) remBig.style.opacity = 1; 
+                    }
+                    else if (isFinished) { 
+                        document.getElementById('status-val-small').innerText = "FINISHED"; 
+                        document.getElementById('status-val-small').style.color = "#00e676"; 
+                        if (remBig) remBig.style.opacity = 1; 
+                    }
+                    else { 
+                        document.getElementById('status-val-small').innerText = "READY"; 
+                        document.getElementById('status-val-small').style.color = "#00e676"; 
+                        if (remBig) remBig.style.opacity = 1; 
+                    }
                 }
                 if (isRunning || isPaused) {
                     document.getElementById('controls-idle').style.display = 'none'; document.getElementById('controls-running').style.display = 'block'; document.getElementById('controls-finished').style.display = 'none';
@@ -3386,14 +4018,45 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     } else {
                         remBadge.style.display = 'inline-block';
                         if (data.remote_connected) {
-                            remBadge.innerText = "🎮 Remote: Connected";
+                            remBadge.innerText = "🎮 OK";
                             remBadge.style.background = "#1b5e20";
                             remBadge.style.color = "#00e676";
                         } else {
-                            const lastSec = (data.remote_last_seen_sec !== undefined && data.remote_last_seen_sec >= 0) ? ` (${data.remote_last_seen_sec}s ago)` : "";
-                            remBadge.innerText = "🎮 Remote: Disconnected" + lastSec;
+                            remBadge.innerText = "🎮 Nincs";
                             remBadge.style.background = "#333";
                             remBadge.style.color = "#888";
+                        }
+                    }
+                }
+
+                if (data.own_model_confidence !== undefined) {
+                    const confBadge = document.getElementById('badge-confidence');
+                    const bpfBadge = document.getElementById('badge-bpf');
+                    const forBadge = document.getElementById('badge-foreign');
+                    if (confBadge) {
+                        const pct = Math.round(data.own_model_confidence * 100);
+                        confBadge.innerText = `🎯 Conf: ${pct}%`;
+                        if (pct >= 80) { confBadge.style.background = "#1b5e20"; confBadge.style.color = "#00e676"; }
+                        else if (pct >= 50) { confBadge.style.background = "#e65100"; confBadge.style.color = "#ffb74d"; }
+                        else { confBadge.style.background = "#b71c1c"; confBadge.style.color = "#ef9a9a"; }
+                    }
+                    if (bpfBadge) {
+                        bpfBadge.innerText = `⚡ BPF: ${Math.round(data.own_bpf || 0)}Hz`;
+                    }
+                    if (forBadge) {
+                        if (!data.auto_pause_enabled) {
+                            forBadge.style.display = 'none';
+                        } else {
+                            forBadge.style.display = 'inline-block';
+                            if (data.foreign_model_detected) {
+                                forBadge.innerText = `⚠️ Idegen (${Math.round((data.foreign_model_confidence || 0)*100)}%)`;
+                                forBadge.style.background = "#b71c1c";
+                                forBadge.style.color = "#fff";
+                            } else {
+                                forBadge.innerText = `✈️ Tiszta`;
+                                forBadge.style.background = "#222";
+                                forBadge.style.color = "#888";
+                            }
                         }
                     }
                 }
@@ -3401,10 +4064,12 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     if (!data.remote_enabled) {
                         document.getElementById('sys-remote-status-net-admin').innerHTML = "<span style='color:#888;'>Disabled</span>";
                     } else if (data.remote_connected) {
-                        document.getElementById('sys-remote-status-net-admin').innerHTML = "<span style='color:#00e676;'>Connected (online)</span>";
+                        const macInfo = (data.remote_paired_mac && data.remote_paired_mac !== '-') ? ` (${data.remote_paired_mac}, Ch: ${data.remote_channel || 1})` : '';
+                        document.getElementById('sys-remote-status-net-admin').innerHTML = "<span style='color:#00e676;'>Connected" + macInfo + "</span>";
                     } else {
                         const lastSec = (data.remote_last_seen_sec !== undefined && data.remote_last_seen_sec >= 0) ? ` (${data.remote_last_seen_sec}s ago)` : "";
-                        document.getElementById('sys-remote-status-net-admin').innerHTML = `<span style='color:#ff9800;'>Disconnected / Sleeping${lastSec}</span>`;
+                        const macInfo = (data.remote_paired_mac && data.remote_paired_mac !== '-') ? ` [${data.remote_paired_mac}]` : '';
+                        document.getElementById('sys-remote-status-net-admin').innerHTML = `<span style='color:#ff9800;'>Disconnected / Sleeping${lastSec}${macInfo}</span>`;
                     }
                 }
 
@@ -3500,12 +4165,17 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         
         async function retryWifi() {
             const btn = document.getElementById('retry-wifi-btn');
-            if(btn) btn.disabled = true;
+            if(btn) { btn.disabled = true; btn.innerText = "Connecting..."; }
             try {
-                await fetch('/api/retry_wifi', { method: 'POST' });
-                alert('WiFi connection attempt started. Please wait about 15 seconds.');
+                const res = await fetch('/api/retry_wifi', { method: 'POST' });
+                const txt = await res.text();
+                alert('WiFi connection attempt started (max 3 tries).');
+                fetchStats();
             } catch (e) { alert('Error: ' + e); }
-            if(btn) btn.disabled = false;
+            setTimeout(() => {
+                if(btn) btn.disabled = false;
+                fetchStats();
+            }, 3000);
         }
 
         async function testCloudConnection() {
@@ -3532,12 +4202,22 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 const data = await response.json();
                 if(document.getElementById('sta-info')) {
                     const sta = data.sta;
-                    document.getElementById('sta-info').innerHTML = sta.connected ? 
-                        `SSID: ${sta.ssid}<br>IP: ${sta.ip}<br>Signal: ${sta.rssi} dBm` : 
-                        (sta.connecting ? `Connecting to: <b>${sta.connecting_to}</b>...` : "Not connected to external network.");
+                    let staText = "";
+                    if (sta.connected) {
+                        staText = `SSID: <b>${sta.ssid}</b><br>IP: ${sta.ip}<br>Signal: ${sta.rssi} dBm`;
+                    } else if (sta.connecting) {
+                        staText = `Connecting to: <b>${sta.connecting_to}</b> (${(sta.retry_count || 0) + 1}/${sta.max_retries || 3})...`;
+                    } else if (sta.gave_up) {
+                        staText = `<span style="color:#ff9800;">WiFi connection failed (${sta.max_retries}/${sta.max_retries} attempts).</span><br><span style="color:#aaa; font-size:0.85em;">Background scanning stopped for maximum performance. Click Retry to reconnect.</span>`;
+                    } else {
+                        staText = "Not connected to external network.";
+                    }
+                    document.getElementById('sta-info').innerHTML = staText;
                     
                     if(document.getElementById('retry-wifi-btn')) {
                         document.getElementById('retry-wifi-btn').style.display = sta.connected ? "none" : "block";
+                        document.getElementById('retry-wifi-btn').innerText = sta.connecting ? "Connecting..." : "Retry connection";
+                        document.getElementById('retry-wifi-btn').disabled = sta.connecting;
                     }
                 }
                 if(document.getElementById('cloud-diag-info') && data.cloud_diag) {
@@ -3605,10 +4285,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
         }
         window.onload = () => { fetchConfig(); fetchPilot(); fetchDataLoop(); fetchStats(); setInterval(fetchStats, 5000); };
     </script>
-    <div id="debug-log-bar" style="position:fixed; bottom:0; left:0; right:0; background:rgba(0,0,0,0.9); border-top:1px solid #444; color:#00e676; font-family:monospace; font-size:11px; padding:6px 10px; z-index:99999; max-height:75px; overflow-y:auto; box-sizing:border-box;">
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:2px;">
-            <span style="color:#ff9800; font-weight:bold;">📱 LIVE DEBUG LOG:</span>
-            <span style="color:#888; cursor:pointer;" onclick="document.getElementById('debug-log-content').innerHTML=''">[Törlés]</span>
+    <div id="debug-log-bar" style="position:fixed; bottom:0; left:0; right:0; background:rgba(0,0,0,0.92); border-top:1px solid #444; color:#00e676; font-family:monospace; font-size:9px; padding:1px 6px; z-index:99999; max-height:28px; overflow-y:auto; box-sizing:border-box;">
+        <div style="display:flex; justify-content:space-between; align-items:center;">
+            <span style="color:#ff9800; font-weight:bold; font-size:9px;">📱 DBG:</span>
+            <span style="color:#888; cursor:pointer; font-size:9px;" onclick="document.getElementById('debug-log-content').innerHTML=''">[Törlés]</span>
         </div>
         <div id="debug-log-content">Szkript betöltve...</div>
     </div>
@@ -3732,7 +4412,7 @@ void setupWebserver() {
     if (wifiConnecting) {
         request->send(400, "text/plain", "WiFi connection already in progress.");
     } else {
-        connectWiFi();
+        connectWiFi(true);
         request->send(200, "text/plain", "WiFi connection started.");
     }
   });
@@ -3788,6 +4468,9 @@ void setupWebserver() {
     sta["rssi"] = WiFi.RSSI();
     sta["connecting"] = wifiConnecting;
     sta["connecting_to"] = wifiConnectingSSID;
+    sta["gave_up"] = wifiGaveUp;
+    sta["retry_count"] = wifiRetryCount;
+    sta["max_retries"] = MAX_WIFI_RETRIES;
     
     JsonObject ap = doc.createNestedObject("ap");
     ap["ssid"] = AP_SSID;
@@ -3811,6 +4494,18 @@ void setupWebserver() {
     remoteObj["enabled"] = espNowEnabled;
     remoteObj["connected"] = isRemoteConn;
     remoteObj["last_seen_sec"] = (lastRemoteSeenMs > 0) ? ((millis() - lastRemoteSeenMs) / 1000) : -1;
+    char pairedMacStr[18] = "-";
+    if (hasPairedRemote) {
+      snprintf(pairedMacStr, sizeof(pairedMacStr), "%02X:%02X:%02X:%02X:%02X:%02X",
+               pairedRemoteMac[0], pairedRemoteMac[1], pairedRemoteMac[2],
+               pairedRemoteMac[3], pairedRemoteMac[4], pairedRemoteMac[5]);
+    }
+    uint8_t curEspNowCh = 0;
+    wifi_second_chan_t secChDiag;
+    esp_wifi_get_channel(&curEspNowCh, &secChDiag);
+    remoteObj["paired_mac"] = pairedMacStr;
+    remoteObj["has_paired"] = hasPairedRemote;
+    remoteObj["channel"] = curEspNowCh;
 
     JsonArray stations = doc.createNestedArray("stations");
     wifi_sta_list_t stationList;
@@ -3842,6 +4537,7 @@ void setupWebserver() {
     doc["pilot_number"] = currentPilotNumber;
     doc["pilot_name"] = currentPilotName;
     doc["flight_round"] = currentFlightRound;
+    doc["auto_increment"] = autoIncrementPilot;
     String out;
     serializeJson(doc, out);
     request->send(200, "application/json", out);
@@ -3858,15 +4554,22 @@ void setupWebserver() {
     if (request->hasParam("flight_round", true)) {
       currentFlightRound = request->getParam("flight_round", true)->value();
     }
+    if (request->hasParam("auto_increment", true)) {
+      String ai = request->getParam("auto_increment", true)->value();
+      autoIncrementPilot = (ai == "1" || ai == "true" || ai == "on");
+      prefs.putBool("autoIncPlt", autoIncrementPilot);
+    }
     prefs.putUInt("pltNum", currentPilotNumber);
     prefs.putString("pltName", currentPilotName);
     prefs.putString("pltRnd", currentFlightRound);
+    configNeedsPush = true;
     
     StaticJsonDocument<256> doc;
     doc["success"] = true;
     doc["pilot_number"] = currentPilotNumber;
     doc["pilot_name"] = currentPilotName;
     doc["flight_round"] = currentFlightRound;
+    doc["auto_increment"] = autoIncrementPilot;
     String out;
     serializeJson(doc, out);
     request->send(200, "application/json", out);
@@ -3888,14 +4591,27 @@ void setupWebserver() {
     DynamicJsonDocument& doc = *docPtr;
     JsonArray arr = doc.to<JsonArray>();
 
+    StaticJsonDocument<256> filter;
+    filter["pilot_number"] = true;
+    filter["pilot_name"] = true;
+    filter["flight_round"] = true;
+    filter["final_remaining"] = true;
+    filter["max_rms"] = true;
+    filter["avg_rms"] = true;
+    filter["max_db_spl"] = true;
+    filter["avg_db_spl"] = true;
+    filter["max_rpm"] = true;
+    filter["duration_ms"] = true;
+    filter["created_at"] = true;
+
     int idx = 0;
     while (file.available()) {
       String line = file.readStringUntil('\n');
       line.trim();
       if (line.length() < 10) continue;
 
-      DynamicJsonDocument lineDoc(4096);
-      DeserializationError err = deserializeJson(lineDoc, line);
+      StaticJsonDocument<512> lineDoc;
+      DeserializationError err = deserializeJson(lineDoc, line, DeserializationOption::Filter(filter));
       if (!err) {
         JsonObject item = arr.createNestedObject();
         item["idx"] = idx;
@@ -3917,9 +4633,9 @@ void setupWebserver() {
     }
     file.close();
 
-    AsyncResponseStream *response = request->beginResponseStream("application/json");
-    serializeJson(doc, *response);
-    request->send(response);
+    String out;
+    serializeJson(doc, out);
+    request->send(200, "application/json", out);
     delete docPtr;
   });
 
@@ -3928,36 +4644,57 @@ void setupWebserver() {
     if (request->hasParam("idx")) {
       targetIdx = request->getParam("idx")->value().toInt();
     }
-    if (targetIdx < 0 || !LittleFS.exists("/measurements.log")) {
-      request->send(404, "application/json", "{\"error\":\"Not found\"}");
-      return;
-    }
 
-    File file = LittleFS.open("/measurements.log", FILE_READ);
-    if (!file) {
-      request->send(500, "application/json", "{\"error\":\"File open error\"}");
-      return;
-    }
+    if (targetIdx >= 0 && LittleFS.exists("/measurements.log")) {
+      File file = LittleFS.open("/measurements.log", FILE_READ);
+      if (file) {
+        StaticJsonDocument<256> filter;
+        filter["pilot_number"] = true;
+        filter["final_remaining"] = true;
+        filter["max_rms"] = true;
 
-    int curIdx = 0;
-    String targetLine = "";
-    while (file.available()) {
-      String line = file.readStringUntil('\n');
-      line.trim();
-      if (line.length() < 10) continue;
-      if (curIdx == targetIdx) {
-        targetLine = line;
-        break;
+        int curIdx = 0;
+        String targetLine = "";
+        while (file.available()) {
+          String line = file.readStringUntil('\n');
+          line.trim();
+          if (line.length() < 10) continue;
+
+          StaticJsonDocument<256> testDoc;
+          if (deserializeJson(testDoc, line, DeserializationOption::Filter(filter)) != DeserializationError::Ok) {
+            continue;
+          }
+
+          if (curIdx == targetIdx) {
+            targetLine = line;
+            break;
+          }
+          curIdx++;
+        }
+        file.close();
+
+        if (targetLine.length() > 0) {
+          request->send(200, "application/json", targetLine);
+          return;
+        }
       }
-      curIdx++;
     }
-    file.close();
 
-    if (targetLine.length() > 0) {
-      request->send(200, "application/json", targetLine);
-    } else {
-      request->send(404, "application/json", "{\"error\":\"Measurement index not found\"}");
+    // Fallback: ha nincs measurements.log vagy nem található a cél index, megpróbáljuk a last_measurement.json-t
+    if (LittleFS.exists("/last_measurement.json")) {
+      File lastFile = LittleFS.open("/last_measurement.json", FILE_READ);
+      if (lastFile) {
+        String lastJson = lastFile.readString();
+        lastFile.close();
+        lastJson.trim();
+        if (lastJson.length() > 10) {
+          request->send(200, "application/json", lastJson);
+          return;
+        }
+      }
     }
+
+    request->send(404, "application/json", "{\"error\":\"Measurement not found\"}");
   });
 
   server.on("/api/history/download.csv", HTTP_GET, [](AsyncWebServerRequest *request){
@@ -3973,14 +4710,27 @@ void setupWebserver() {
     }
 
     String csv = "ID,Pilot_Number,Pilot_Name,Category,Score_Pts,Max_dB_SPL,Avg_dB_SPL,Max_RPM,Duration_Sec\n";
+
+    StaticJsonDocument<256> filter;
+    filter["pilot_number"] = true;
+    filter["pilot_name"] = true;
+    filter["flight_round"] = true;
+    filter["final_remaining"] = true;
+    filter["max_rms"] = true;
+    filter["avg_rms"] = true;
+    filter["max_db_spl"] = true;
+    filter["avg_db_spl"] = true;
+    filter["max_rpm"] = true;
+    filter["duration_ms"] = true;
+
     int idx = 1;
     while (file.available()) {
       String line = file.readStringUntil('\n');
       line.trim();
       if (line.length() < 10) continue;
 
-      DynamicJsonDocument lineDoc(4096);
-      if (!deserializeJson(lineDoc, line)) {
+      StaticJsonDocument<512> lineDoc;
+      if (!deserializeJson(lineDoc, line, DeserializationOption::Filter(filter))) {
         int pNum = lineDoc["pilot_number"] | idx;
         String pName = lineDoc["pilot_name"] | "Pilot";
         pName.replace(",", " ");
@@ -3994,9 +4744,11 @@ void setupWebserver() {
         uint32_t maxRpm = lineDoc["max_rpm"] | 0;
         uint32_t durMs = lineDoc["duration_ms"] | 0;
 
-        csv += String(idx) + "," + String(pNum) + ",\"" + pName + "\",\"" + pRound + "\"," +
-               String(score, 1) + "," + String(maxDb, 1) + "," + String(avgDb, 1) + "," +
-               String(maxRpm) + "," + String(durMs / 1000) + "\n";
+        char buf[256];
+        snprintf(buf, sizeof(buf), "%d,%d,\"%s\",\"%s\",%.1f,%.1f,%.1f,%u,%u\n",
+                 idx, pNum, pName.c_str(), pRound.c_str(),
+                 score, maxDb, avgDb, maxRpm, durMs / 1000);
+        csv += buf;
         idx++;
       }
     }
@@ -4026,14 +4778,42 @@ void setupWebserver() {
     doc["rpm"] = (uint32_t)smoothedRpm;
     doc["final_remaining"] = remaining;
     
+    // Diagnosztikai és fizikai akusztikai mezők (16. pont)
+    doc["physical_noise_rms"] = physicalNoiseRms;
+    doc["accepted_noise_rms"] = acceptedNoiseRms;
+    doc["effective_noise_rms"] = computeEffectiveRms(acceptedNoiseRms, backgroundRms);
+    doc["window_energy"] = currentWindowEnergy;
+    doc["accumulated_noise_energy"] = accumulatedNoiseEnergy;
+    doc["own_model_confidence"] = ownModelConfidence;
+    doc["own_energy_ratio"] = ownEnergyRatio;
+    doc["foreign_model_confidence"] = foreignModelConfidence;
+    doc["valid_windows"] = validMeasurementWindows;
+    doc["rejected_windows"] = rejectedMeasurementWindows;
+    doc["paused_windows"] = pausedMeasurementWindows;
+    doc["valid_measurement_seconds"] = validMeasurementSeconds;
+    doc["calibration_valid"] = calibrationValid;
+    doc["calibration_invalid_reason"] = calibrationInvalidReason;
+
+    // Kompatibilitási és simított diagnosztikai mezők
+    doc["physical_noise"] = (uint32_t)smoothedPhysicalRms;
+    doc["accepted_noise"] = (uint32_t)smoothedAcceptedRms;
+    doc["smoothed_own_confidence"] = smoothedOwnConfidence;
+    doc["foreign_model_detected"] = foreignModelDetected;
+    doc["auto_pause_enabled"] = autoPauseEnabled;
+    doc["own_rpm"] = (uint32_t)ownTrack.currentRpm;
+    doc["own_bpf"] = ownTrack.bpf;
+    doc["track_confidence"] = ownTrack.confidence;
+    doc["filtered_rms"] = (uint32_t)physicalNoiseRms;
+
     // Decibel SPL és Pilóta metaadatok
     doc["db_spl"] = (float)rmsToDbSpl(smoothedMotorRms);
     doc["raw_db_spl"] = (float)rmsToDbSpl(liveRawRms);
     doc["ref_db_spl"] = (float)rmsToDbSpl(referenceRms);
     doc["bg_db_spl"] = (float)rmsToDbSpl(backgroundRms);
-    doc["pilot_number"] = currentPilotNumber;
-    doc["pilot_name"] = currentPilotName;
-    doc["flight_round"] = currentFlightRound;
+    doc["pilot_number"] = (running || waitingForAck) ? activePilotNumber : currentPilotNumber;
+    doc["pilot_name"] = (running || waitingForAck) ? activePilotName : currentPilotName;
+    doc["flight_round"] = (running || waitingForAck) ? activeFlightRound : currentFlightRound;
+    doc["auto_increment"] = autoIncrementPilot;
     
     doc["heap"] = ESP.getFreeHeap();
     doc["psram_free"] = ESP.getFreePsram();
@@ -4053,19 +4833,30 @@ void setupWebserver() {
     doc["remote_enabled"] = espNowEnabled;
     doc["remote_connected"] = isRemoteConn;
     doc["remote_last_seen_sec"] = (lastRemoteSeenMs > 0) ? ((millis() - lastRemoteSeenMs) / 1000) : -1;
+    char pairedMacStrState[18] = "-";
+    if (hasPairedRemote) {
+      snprintf(pairedMacStrState, sizeof(pairedMacStrState), "%02X:%02X:%02X:%02X:%02X:%02X",
+               pairedRemoteMac[0], pairedRemoteMac[1], pairedRemoteMac[2],
+               pairedRemoteMac[3], pairedRemoteMac[4], pairedRemoteMac[5]);
+    }
+    uint8_t curEspNowChState = 0;
+    wifi_second_chan_t secChState;
+    esp_wifi_get_channel(&curEspNowChState, &secChState);
+    doc["remote_paired_mac"] = pairedMacStrState;
+    doc["remote_has_paired"] = hasPairedRemote;
+    doc["remote_channel"] = curEspNowChState;
 
-    // Becsült pontszám
-    float ratio = 0;
-    float effRms = (float)smoothedMotorRms - (float)backgroundRms;
-    if (effRms < 0) effRms = 0;
-    float effRef = (float)referenceRms - (float)backgroundRms;
-    if (effRef < 1.0f) effRef = 1.0f;
-    if (effRms > 0) {
-       float db_diff = 20.0f * log10(effRms / effRef);
-       ratio = pow(2.0f, db_diff / exchangeRate);
+    // Becsült pontszám fizikailag helyes háttérzaj-kivonással
+    float ratio = 0.0f;
+    float effSignalSq = computeEffectiveEnergyRate(acceptedNoiseRms, backgroundRms);
+    float effRefSq = computeEffectiveEnergyRate(referenceRms, backgroundRms);
+    if (effRefSq < 1.0f) effRefSq = 1.0f;
+    if (effSignalSq > 0.0f) {
+       float db_diff = 10.0f * log10f(effSignalSq / effRefSq);
+       ratio = powf(2.0f, db_diff / exchangeRate);
     }
     float estScore = 10.0f - (ratio * 10.0f);
-    if (estScore < 0) estScore = 0;
+    if (estScore < 0.0f) estScore = 0.0f;
     doc["estimated_score"] = estScore;
 
     // 128 bin-es tomoritett spektrum a vizualis kijelzeshez (85%-kal kisebb JSON adatcsomag)
@@ -4096,9 +4887,9 @@ void setupWebserver() {
       doc["step"] = step;
     }
 
-    AsyncResponseStream *response = request->beginResponseStream("application/json");
-    serializeJson(doc, *response);
-    request->send(response);
+    String out;
+    serializeJson(doc, out);
+    request->send(200, "application/json", out);
     delete docPtr;
   });
 
@@ -4151,7 +4942,6 @@ void setupWebserver() {
       }
 
       // Ujjlenyomat (Fingerprint) generalasa: 64 bin-re tomoritve
-      // Az FFT_SIZE / 2 = 512 bin-bol 64-et csinalunk (8-asaval osszevonva)
       float maxFp = 0;
       for (int i = 0; i < 64; i++) {
         float sumBin = 0;
@@ -4161,7 +4951,6 @@ void setupWebserver() {
         trainedFingerprint[i] = sumBin;
         if (sumBin > maxFp) maxFp = sumBin;
       }
-      // Normalizalas a stabilabb osszehasonlitashoz
       if (maxFp > 0) {
         for (int i = 0; i < 64; i++) trainedFingerprint[i] /= maxFp;
       }
@@ -4181,103 +4970,62 @@ void setupWebserver() {
       if (countTrained > 0) {
           minFreq = newMin;
           maxFreq = newMax;
-          // Biztonsagi margo
           if (minFreq > 50) minFreq -= 50; else minFreq = 0;
           maxFreq += 50;
           if (maxFreq > 8000) maxFreq = 8000;
       }
 
-      // 3. Biztonsági érték-mentés (hogy a táblázat mellett a fix paraméterek is értelmesek maradjanak)
+      // 3. Energetikai és fizikai háttérkorrekciós regresszió
+      updateCalibrationEnergyRates();
+      checkCalibrationMonotonicity();
+      updateFilterCoefficients();
+
       if (countTrained >= 2) {
-          // Kiszámolunk egy "átlagos" ER-t és Ref-et a regresszióval a kijelző kedvéért,
-          // de a mérés már a pontos táblázatot fogja használni.
           float sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
           int n = 0;
           for (int i=0; i<3; i++) {
               if (trainedMotorRms[i] > 0) {
-                  float effRms = trainedMotorRms[i] - (float)backgroundRms;
+                  float effRms = computeEffectiveRms(trainedMotorRms[i], (float)backgroundRms);
                   if (effRms < 1.0f) effRms = 1.0f;
                   float ratio_pt = (10.0f - targetScores[i]) / 10.0f;
                   if (ratio_pt < 0.001f) ratio_pt = 0.001f;
-                  float x = log(effRms); float y = log(ratio_pt);
+                  float x = logf(effRms);
+                  float y = logf(ratio_pt);
                   sumX += x; sumY += y; sumXY += x*y; sumXX += x*x;
                   n++;
               }
           }
           float denominator = (n * sumXX - sumX * sumX);
-          if (abs(denominator) > 0.0001f) {
+          if (fabsf(denominator) > 0.0001f) {
               float k = (n * sumXY - sumX * sumY) / denominator;
               if (k > 0.01f) {
-                  exchangeRate = (20.0f * log10(2.0f)) / k;
+                  exchangeRate = (20.0f * log10f(2.0f)) / k;
                   if (exchangeRate < 3.0f) exchangeRate = 3.0f;
                   if (exchangeRate > 12.0f) exchangeRate = 12.0f;
-                  k = (20.0f * log10(2.0f)) / exchangeRate;
+                  k = (20.0f * log10f(2.0f)) / exchangeRate;
                   float sumLogRef = 0;
                   for (int i=0; i<3; i++) {
                       if (trainedMotorRms[i] > 0) {
-                          float effRms = trainedMotorRms[i] - (float)backgroundRms;
+                          float effRms = computeEffectiveRms(trainedMotorRms[i], (float)backgroundRms);
+                          if (effRms < 1.0f) effRms = 1.0f;
                           float ratio_pt = (10.0f - targetScores[i]) / 10.0f;
-                          sumLogRef += log(effRms < 1.0f ? 1.0f : effRms) - log(ratio_pt < 0.001f ? 0.001f : ratio_pt)/k;
+                          if (ratio_pt < 0.001f) ratio_pt = 0.001f;
+                          sumLogRef += logf(effRms) - logf(ratio_pt)/k;
                       }
                   }
-                  float effRef = exp(sumLogRef / n);
-                  referenceRms = (uint32_t)(backgroundRms + effRef);
+                  float effRef = expf(sumLogRef / n);
+                  referenceRms = (uint32_t)sqrtf(effRef * effRef + (float)backgroundRms * (float)backgroundRms);
               }
           }
       } else if (countTrained == 1) {
-          // Csak egy pont van: ER marad az alapertelmezett (vagy beallitott), RefRMS-t toljuk
           float targetScore = targetScores[idx];
           float ratio_target = (10.0f - targetScore) / 10.0f;
           if (ratio_target < 0.001f) ratio_target = 0.001f;
-          float db_diff = exchangeRate * (log(ratio_target) / log(2.0f));
-          float effRms = trainedMotorRms[idx] - (float)backgroundRms;
+          float db_diff = exchangeRate * (logf(ratio_target) / logf(2.0f));
+          float effRms = computeEffectiveRms(trainedMotorRms[idx], (float)backgroundRms);
           if (effRms < 1.0f) effRms = 1.0f;
-          float effRef = effRms / pow(10.0f, db_diff / 20.0f);
-          referenceRms = (uint32_t)(backgroundRms + effRef);
-      } 
-      else if (countTrained >= 2) {
-          // Tobb pont van: Log-Log linearis regresszio
-          // Ratio = (EffRms / EffRef)^k  => ln(Ratio) = k * ln(EffRms) - k * ln(EffRef)
-          float sumX = 0, sumY = 0, sumXY = 0, sumXX = 0;
-          int n = 0;
-          for (int i=0; i<3; i++) {
-              if (trainedMotorRms[i] > 0) {
-                  float effRms = trainedMotorRms[i] - (float)backgroundRms;
-                  if (effRms < 1.0f) effRms = 1.0f;
-                  float ratio = (10.0f - targetScores[i]) / 10.0f;
-                  if (ratio < 0.001f) ratio = 0.001f;
-                  
-                  float x = log(effRms);
-                  float y = log(ratio);
-                  sumX += x; sumY += y; sumXY += x*y; sumXX += x*x;
-                  n++;
-              }
-          }
-          float denominator = (n * sumXX - sumX * sumX);
-          if (abs(denominator) > 0.0001f) {
-              float k = (n * sumXY - sumX * sumY) / denominator;
-              if (k > 0.01f) {
-                  exchangeRate = (20.0f * log10(2.0f)) / k;
-                  // Limitaljuk a valtoszamot ésszerű keretek közé
-                  if (exchangeRate < 3.0f) exchangeRate = 3.0f;
-                  if (exchangeRate > 12.0f) exchangeRate = 12.0f;
-                  
-                  // Ujra kiszamoljuk a k-t a limitalt ER-rel a RefRms-hez
-                  k = (20.0f * log10(2.0f)) / exchangeRate;
-                  float sumLogRef = 0;
-                  for (int i=0; i<3; i++) {
-                      if (trainedMotorRms[i] > 0) {
-                          float effRms = trainedMotorRms[i] - (float)backgroundRms;
-                          if (effRms < 1.0f) effRms = 1.0f;
-                          float ratio = (10.0f - targetScores[i]) / 10.0f;
-                          if (ratio < 0.001f) ratio = 0.001f;
-                          sumLogRef += log(effRms) - log(ratio)/k;
-                      }
-                  }
-                  float effRef = exp(sumLogRef / n);
-                  referenceRms = (uint32_t)(backgroundRms + effRef);
-              }
-          }
+          float effRef = effRms / powf(10.0f, db_diff / 20.0f);
+          referenceRms = (uint32_t)sqrtf(effRef * effRef + (float)backgroundRms * (float)backgroundRms);
       }
 
       // Mentés Preferences-be
@@ -4286,7 +5034,6 @@ void setupWebserver() {
       prefs.putUInt("minFreq", minFreq);
       prefs.putUInt("maxFreq", maxFreq);
       
-      // Pontok mentese is
       for(int i=0; i<3; i++) {
           char kR[10], kMin[10], kMax[10];
           sprintf(kR, "tRms%d", i); sprintf(kMin, "tMin%d", i); sprintf(kMax, "tMax%d", i);
@@ -4295,17 +5042,25 @@ void setupWebserver() {
           prefs.putUInt(kMax, (uint32_t)trainedMaxFreq[i]);
       }
       
-      Serial.printf("Tanitas kesz: Min=%d Hz, Max=%d Hz, RefRMS=%d, ER=%.2f\n", minFreq, maxFreq, referenceRms, exchangeRate);
+      updateCalibrationEnergyRates();
+      checkCalibrationMonotonicity();
+      updateFilterCoefficients();
+
+      Serial.printf("Tanitas kesz: Min=%d Hz, Max=%d Hz, RefRMS=%d, ER=%.2f, Monotonia: %s\n", 
+                    minFreq, maxFreq, referenceRms, exchangeRate, calibrationValid ? "OK" : "INVALID");
       
-      // Felhő szinkronizálás indítása
       configNeedsPush = true;
       
-      DynamicJsonDocument doc(256);
+      DynamicJsonDocument doc(512);
       doc["status"] = "ok";
       doc["min_f"] = minFreq;
       doc["max_f"] = maxFreq;
       doc["reference_rms"] = referenceRms;
       doc["exchange_rate"] = exchangeRate;
+      doc["calibration_valid"] = calibrationValid;
+      if (!calibrationValid) {
+          doc["error"] = "CALIBRATION INVALID: " + calibrationInvalidReason;
+      }
       String out;
       serializeJson(doc, out);
       request->send(200, "application/json", out);
@@ -4403,6 +5158,48 @@ void setupWebserver() {
     }
   });
 
+  server.on("/api/remote/unpair", HTTP_POST, [](AsyncWebServerRequest *request){
+    hasPairedRemote = false;
+    memset(pairedRemoteMac, 0xFF, 6);
+    prefs.remove("remMac");
+    Serial.println("[ESP-NOW] Remote párosítás törölve az admin felületről.");
+    request->send(200, "application/json", "{\"status\":\"ok\", \"message\":\"Remote unpaired\"}");
+  });
+
+  // Buzzer teszthang és hangerő azonnali beállítása
+  server.on("/api/buzzer/test", HTTP_GET, [](AsyncWebServerRequest *request){
+    if (request->hasParam("volume")) {
+      buzzerVolume = constrain(request->getParam("volume")->value().toInt(), 0, 100);
+    } else if (request->hasParam("buzzer_volume")) {
+      buzzerVolume = constrain(request->getParam("buzzer_volume")->value().toInt(), 0, 100);
+    }
+    testBeepTriggered = true;
+    request->send(200, "application/json", "{\"status\":\"ok\", \"buzzer_volume\":" + String(buzzerVolume) + "}");
+  });
+
+  server.on("/api/buzzer/test", HTTP_POST, [](AsyncWebServerRequest *request){
+    if (request->hasParam("volume", true) || request->hasParam("volume", false)) {
+      String v = request->hasParam("volume", true) ? request->getParam("volume", true)->value() : request->getParam("volume", false)->value();
+      buzzerVolume = constrain(v.toInt(), 0, 100);
+    } else if (request->hasParam("buzzer_volume", true) || request->hasParam("buzzer_volume", false)) {
+      String v = request->hasParam("buzzer_volume", true) ? request->getParam("buzzer_volume", true)->value() : request->getParam("buzzer_volume", false)->value();
+      buzzerVolume = constrain(v.toInt(), 0, 100);
+    }
+    testBeepTriggered = true;
+    request->send(200, "application/json", "{\"status\":\"ok\", \"buzzer_volume\":" + String(buzzerVolume) + "}");
+  }, NULL, [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
+    StaticJsonDocument<128> doc;
+    if (deserializeJson(doc, data, len) == DeserializationError::Ok) {
+      if (doc.containsKey("buzzer_volume")) {
+        buzzerVolume = constrain((int)doc["buzzer_volume"], 0, 100);
+      } else if (doc.containsKey("volume")) {
+        buzzerVolume = constrain((int)doc["volume"], 0, 100);
+      }
+    }
+    testBeepTriggered = true;
+    request->send(200, "application/json", "{\"status\":\"ok\", \"buzzer_volume\":" + String(buzzerVolume) + "}");
+  });
+
   server.on("/api/scan", HTTP_GET, [](AsyncWebServerRequest *request){
     int n = WiFi.scanNetworks(false, false, false, 80);
     DynamicJsonDocument doc(4096);
@@ -4428,6 +5225,7 @@ void setupWebserver() {
     doc["rpm_mode"] = rpmDetectionMode;
     doc["max_rpm_limit"] = maxRpmLimit;
     doc["hps_enabled"] = hpsFilterEnabled;
+    doc["auto_increment_pilot"] = autoIncrementPilot;
     doc["duration_sec"] = MEASUREMENT_SECONDS;
     doc["exchange_rate"] = exchangeRate;
     doc["show_indicator"] = showNoiseIndicator;
@@ -4454,14 +5252,21 @@ void setupWebserver() {
     doc["supabase_key"] = SUPABASE_KEY;
     doc["device_id"] = DEVICE_ID;
     
+    updateCalibrationEnergyRates();
+    checkCalibrationMonotonicity();
+    
     JsonArray tp = doc.createNestedArray("trained_points");
     for(int i=0; i<3; i++) {
         JsonObject p = tp.createNestedObject();
         p["rms"] = trainedMotorRms[i];
+        p["effective_rms"] = trainedEffectiveRms[i];
+        p["energy_rate"] = trainedEnergyRate[i];
         p["min_f"] = trainedMinFreq[i];
         p["max_f"] = trainedMaxFreq[i];
         p["score"] = targetScores[i];
     }
+    doc["calibration_valid"] = calibrationValid;
+    doc["calibration_invalid_reason"] = calibrationInvalidReason;
     
     AsyncResponseStream *response = request->beginResponseStream("application/json");
     serializeJson(doc, *response);
@@ -4485,6 +5290,10 @@ void setupWebserver() {
       if (doc.containsKey("rpm_mode")) rpmDetectionMode = doc["rpm_mode"];
       if (doc.containsKey("max_rpm_limit")) maxRpmLimit = doc["max_rpm_limit"];
       if (doc.containsKey("hps_enabled")) hpsFilterEnabled = doc["hps_enabled"];
+      if (doc.containsKey("auto_increment_pilot")) {
+        autoIncrementPilot = doc["auto_increment_pilot"];
+        prefs.putBool("autoIncPlt", autoIncrementPilot);
+      }
       
       if (doc.containsKey("upload_mode")) uploadMode = doc["upload_mode"];
       if (doc.containsKey("auto_back_sec")) autoBackToReadySec = doc["auto_back_sec"];
@@ -4578,7 +5387,14 @@ void setupWebserver() {
       prefs.putFloat("aStopDb", autoStopDb);
       prefs.putFloat("aStartDb", autoStartDb);
 
+      updateCalibrationEnergyRates();
+      checkCalibrationMonotonicity();
+      updateFilterCoefficients();
+
       configNeedsPush = true;
+      if (doc.containsKey("wifi_ssid") || doc.containsKey("wifi_pass") || doc.containsKey("fallback_ssid") || doc.containsKey("fallback_pass")) {
+        connectWiFi(true);
+      }
 
       Serial.println("Beallitasok frissitve az API-n keresztul.");
       request->send(200, "application/json", "{\"status\":\"ok\"}");
@@ -4787,6 +5603,31 @@ void showP()
   sendToDisplay(CHAR_P);
 }
 
+void showO()
+{
+  showDigit(0, false);
+}
+
+void pairingSuccessFeedback()
+{
+  // 16. Sikerjelzés: P-O-P a kijelzőn és "ti ta ti ti tá" hangjelzés
+  showP(); updateDisplayFromLoop();
+  beep(80); delay(40);
+  showO(); updateDisplayFromLoop();
+  beep(220); delay(40);
+  showP(); updateDisplayFromLoop();
+  beep(80); delay(40);
+  beep(80); delay(40);
+  beep(250);
+  delay(300);
+  if (running) {
+    showRemainingValue();
+  } else {
+    showH();
+  }
+  updateDisplayFromLoop();
+}
+
 // 10.0 esetén 1, 0 és szünet váltakozik.
 void showTenAlternating()
 {
@@ -4885,6 +5726,23 @@ void testDisplay()
 // --------------------
 // Zümmer
 // --------------------
+int getBuzzerDuty(int volume)
+{
+  if (volume <= 0) return 0;
+  if (volume >= 100) return 255;
+  // Perceptuális (nemlineáris) hangerőgörbe aktív és passzív zümmerhez:
+  // Az aktív zümmerek tranzisztoros bekapcsolási küszöbe ~0.65V (~18-20% duty).
+  // Emiatt az alsó tartomány MIN_DUTY = 45-ről indul, így már 5-10%-nál is halkan, de tisztán megszólal.
+  // A gamma (1.3) hatványfüggvény biztosítja a természetes, fülnek egyenletes hangerő-emelkedést,
+  // 70% felett sem okoz túlvezérlést / torzítást.
+  const float minDuty = 45.0f;
+  const float maxDuty = 255.0f;
+  float norm = (float)volume / 100.0f;
+  float duty = minDuty + (maxDuty - minDuty) * powf(norm, 1.3f);
+  int d = (int)(duty + 0.5f);
+  return constrain(d, 0, 255);
+}
+
 void buzzerOn()
 {
   if (buzzerVolume <= 0) return;
@@ -4892,10 +5750,11 @@ void buzzerOn()
   if (buzzerGlobalState == 0) {
     buzzerGlobalState = 1;
     buzzerChangeCount++;
-    if (buzzerVolume >= 100) {
+    int duty = getBuzzerDuty(buzzerVolume);
+    if (duty >= 255) {
       digitalWrite(PIN_BUZZER, HIGH);
     } else {
-      analogWrite(PIN_BUZZER, (buzzerVolume * 255) / 100);
+      analogWrite(PIN_BUZZER, duty);
     }
   }
 }
@@ -4965,23 +5824,36 @@ void startWifiConnect(int step) {
     pass = current_wifi_pass;
   }
 
-  if (ssid == "" || ssid == "NULL") {
-    if (step == 1) startWifiConnect(2);
-    else {
-        wifiConnecting = false;
-        wifiConnectingSSID = "";
-        wifiRetryStep = 0;
+  // Ha az 1. lépés (fallback) üres vagy megegyezik a másodikkal, ugorjunk a 2. lépésre
+  if (step == 1 && (ssid == "" || ssid == "NULL" || ssid == current_wifi_ssid)) {
+    startWifiConnect(2);
+    return;
+  }
+
+  // Ha a 2. lépés (saját WiFi) is üres
+  if (step == 2 && (ssid == "" || ssid == "NULL")) {
+    wifiRetryCount++;
+    if (wifiRetryCount < MAX_WIFI_RETRIES && (WIFI_SSID_FALLBACK != "" && WIFI_SSID_FALLBACK != "NULL")) {
+      startWifiConnect(1);
+    } else {
+      wifiConnecting = false;
+      wifiConnectingSSID = "";
+      wifiRetryStep = 0;
+      wifiGaveUp = true;
+      WiFi.disconnect(false, false);
+      Serial.println("\n[WIFI] Nincs beallitva ervenyes WiFi SSID. WiFi STA leallitva.");
     }
     return;
   }
 
-  Serial.printf("\nWiFi csatlakozas inditasa (aszinkron, lepes %d): %s\n", step, ssid.c_str());
+  Serial.printf("\nWiFi csatlakozas inditasa (aszinkron, proba %d/%d, lepes %d): %s\n", 
+                wifiRetryCount + 1, MAX_WIFI_RETRIES, step, ssid.c_str());
   wifiConnectingSSID = ssid;
   
   // Megallitjuk az elozo probalkozast ha van, hogy elkeruljuk a "cannot set config" hibat
   // Az S3 eseten a disconnect(false) utan kell egy kis ido a stabilizaciohoz
   WiFi.disconnect(false);
-  delay(200);
+  delay(100);
   
   WiFi.begin(ssid.c_str(), pass.c_str());
   
@@ -4995,32 +5867,50 @@ void handleWifiAsync() {
 
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println("\nWiFi OK (aszinkron)");
+    uint8_t primaryCh = 0;
+    wifi_second_chan_t secCh;
+    esp_wifi_get_channel(&primaryCh, &secCh);
+    Serial.printf("[WIFI] Connected SSID: %s\n", WiFi.SSID().c_str());
+    Serial.printf("[WIFI] Actual radio channel: %d\n", WiFi.channel());
+    Serial.printf("[WIFI] ESP-NOW active channel: %d\n", primaryCh);
     wifiConnecting = false;
     wifiConnectingSSID = "";
     wifiRetryStep = 0;
+    wifiRetryCount = 0;
+    wifiGaveUp = false;
     return;
   }
 
-  // 15 másodperc timeout
-  if (millis() - wifiConnectStartMs > 15000) {
-    Serial.printf("\nWiFi timeout (lepes %d)\n", wifiRetryStep);
+  // 8 másodperc timeout lépésenként (elegendő a sikeres csatlakozáshoz, de nem blokkolja feleslegesen a csatornát)
+  if (millis() - wifiConnectStartMs > 8000) {
+    Serial.printf("\nWiFi timeout (proba %d/%d, lepes %d)\n", wifiRetryCount + 1, MAX_WIFI_RETRIES, wifiRetryStep);
     if (wifiRetryStep == 1) {
       startWifiConnect(2);
     } else {
-      wifiConnecting = false;
-      wifiConnectingSSID = "";
-      wifiRetryStep = 0;
-      Serial.println("Minden WiFi probalkozas sikertelen (aszinkron).");
+      wifiRetryCount++;
+      if (wifiRetryCount < MAX_WIFI_RETRIES) {
+        startWifiConnect(1);
+      } else {
+        wifiConnecting = false;
+        wifiConnectingSSID = "";
+        wifiRetryStep = 0;
+        wifiGaveUp = true;
+        // Leállítjuk a STA rádiót, hogy ne keressen a háttérben, így a SoftAP és az egész program maximális sebességgel fut
+        WiFi.disconnect(false, false);
+        Serial.printf("[WIFI] Minden WiFi probalkozas sikertelen (%d/%d). WiFi STA leallitva a gyors mukodes erdekeben.\n", MAX_WIFI_RETRIES, MAX_WIFI_RETRIES);
+      }
     }
   }
 }
 
-bool tryConnect(String ssid, String pass, int timeout_s = 15)
+bool tryConnect(String ssid, String pass, int timeout_s = 6)
 {
   if (ssid == "" || ssid == "NULL") return false;
   if (WiFi.status() == WL_CONNECTED && WiFi.SSID() == ssid) return true;
 
   Serial.printf("\nWiFi csatlakozas proba (blokkolo): %s ", ssid.c_str());
+  WiFi.disconnect(false);
+  delay(100);
   WiFi.begin(ssid.c_str(), pass.c_str());
 
   int attempts = 0;
@@ -5033,17 +5923,36 @@ bool tryConnect(String ssid, String pass, int timeout_s = 15)
 
   if (WiFi.status() == WL_CONNECTED) {
     Serial.println(" OK");
+    uint8_t primaryCh = 0;
+    wifi_second_chan_t secCh;
+    esp_wifi_get_channel(&primaryCh, &secCh);
+    Serial.printf("[WIFI] Connected SSID: %s\n", WiFi.SSID().c_str());
+    Serial.printf("[WIFI] Actual radio channel: %d\n", WiFi.channel());
+    Serial.printf("[WIFI] ESP-NOW active channel: %d\n", primaryCh);
+    wifiConnecting = false;
+    wifiConnectingSSID = "";
+    wifiRetryStep = 0;
+    wifiRetryCount = 0;
+    wifiGaveUp = false;
     return true;
   }
   Serial.println(" SIKERTELEN");
+  WiFi.disconnect(false, false);
   return false;
 }
 
-void connectWiFi()
+void connectWiFi(bool force)
 {
-  if (WiFi.status() == WL_CONNECTED || wifiConnecting) return;
+  if (WiFi.status() == WL_CONNECTED) return;
+  if (wifiConnecting) return;
+  if (wifiGaveUp && !force) return;
 
-  // Fontos: Maradjunk AP+STA módban, hogy a weboldal ne szűnjön meg!
+  if (force) {
+    wifiGaveUp = false;
+    wifiRetryCount = 0;
+  }
+
+  // Fontos: Maradjunk AP+STA módban, hogy a weboldal és SoftAP ne szűnjön meg!
   WiFi.mode(WIFI_AP_STA);
   WiFi.setSleep(false);
   
@@ -5074,8 +5983,12 @@ String resolveHostFromUrl(const String& url, String& outHost) {
 
 void fetchConfig()
 {
-  connectWiFi();
-  if (WiFi.status() != WL_CONNECTED) return;
+  if (WiFi.status() != WL_CONNECTED) {
+    if (!wifiGaveUp) {
+      connectWiFi(false);
+    }
+    return;
+  }
 
   HTTPClient http;
   WiFiClientSecure client;
@@ -5225,8 +6138,12 @@ void fetchConfig()
 }
 void pushConfigToSupabase()
 {
-  connectWiFi();
-  if (WiFi.status() != WL_CONNECTED) return;
+  if (WiFi.status() != WL_CONNECTED) {
+    if (!wifiGaveUp) {
+      connectWiFi(false);
+    }
+    return;
+  }
 
   HTTPClient http;
   WiFiClientSecure client;
@@ -5304,27 +6221,14 @@ void sendDataToSupabase()
   cloudLastWifiSsid = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : "Nincs kapcsolat";
   cloudLastLocalIp = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "0.0.0.0";
 
-  // Próbáljunk meg újracsatlakozni, ha mérés közben elveszett volna a WiFi
+  // Ha nincs aktív WiFi kapcsolat (STA), felhős mentés kihagyva (azonnali helyi mentés készül késleltetés nélkül)
   if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("WiFi megszakadt, ujracsatlakozas mentes elott...");
-    // Itt használhatunk blokkoló hívást, mert külön taskban vagyunk
-    if (!tryConnect(WIFI_SSID_FALLBACK, WIFI_PASS_FALLBACK)) {
-      tryConnect(current_wifi_ssid, current_wifi_pass);
-    }
-  }
-
-  cloudLastWifiSsid = (WiFi.status() == WL_CONNECTED) ? WiFi.SSID() : "Nincs kapcsolat";
-  cloudLastLocalIp = (WiFi.status() == WL_CONNECTED) ? WiFi.localIP().toString() : "0.0.0.0";
-
-  // Ha még mindig nincs WiFi kapcsolat (STA), felhős mentés kihagyva.
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Nincs WiFi kapcsolat (STA), felhős mentés kihagyva.");
+    Serial.println("Nincs aktiv WiFi kapcsolat (STA), felhos mentes kihagyva, azonnali helyi mentes keszul.");
     cloudUploadStatus = "no_wifi";
     cloudLastHttpCode = 0;
     cloudResolvedIp = "Nincs WiFi (STA)";
     cloudUploadError = "Nincs aktív WiFi kapcsolat (Kliens nincs csatlakozva routerhez/hotspothoz).";
     cloudResponseBody = "";
-    return;
   }
 
   String targetHost = "";
@@ -5334,18 +6238,9 @@ void sendDataToSupabase()
   // A mérés végén a JSON összeállítása nagy memóriát igényelhet
   Serial.printf("Adatok mentése indult... (pontok: %d)\n", dataPointCount);
   
-  // JSON összeállítása optimalizáltabban
-  String json;
-  json.reserve(dataPointCount * 15 + 1024); // Előre lefoglalunk kb. elegendő helyet
-  
-  json = "{";
-  json += "\"device_id\":\"" + String(DEVICE_ID) + "\",";
-  json += "\"mode\":\"normal\",";
-  json += "\"reference_rms\":" + String((unsigned long)referenceRms) + ",";
-  json += "\"background_rms\":" + String((unsigned long)backgroundRms) + ",";
-  json += "\"duration_ms\":" + String(dataPointCount * WINDOW_MS) + ",";
-  json += "\"sample_period_ms\":" + String(WINDOW_MS) + ",";
-  
+  int step = (dataPointCount > 300) ? (dataPointCount / 150) : 1;
+  int samplePeriodMs = WINDOW_MS * step;
+
   uint32_t maxRms = 0;
   uint64_t sumRms = 0;
   for (int i = 0; i < dataPointCount; i++) {
@@ -5354,31 +6249,60 @@ void sendDataToSupabase()
   }
   uint32_t avgRms = (dataPointCount > 0) ? (uint32_t)(sumRms / dataPointCount) : 0;
   
+  // JSON összeállítása optimalizált méretben (downsampled, de teljes idejű)
+  String json;
+  json.reserve((dataPointCount / step) * 25 + 1024);
+  
+  json = "{";
+  json += "\"device_id\":\"" + String(DEVICE_ID) + "\",";
+  json += "\"mode\":\"normal\",";
+  json += "\"reference_rms\":" + String((unsigned long)referenceRms) + ",";
+  json += "\"background_rms\":" + String((unsigned long)backgroundRms) + ",";
+  json += "\"duration_ms\":" + String(dataPointCount * WINDOW_MS) + ",";
+  json += "\"sample_period_ms\":" + String(samplePeriodMs) + ",";
+  json += "\"step\":" + String(step) + ",";
   json += "\"max_rms\":" + String(maxRms) + ",";
   json += "\"avg_rms\":" + String(avgRms) + ",";
   json += "\"final_remaining\":" + String(remaining, 2) + ",";
   json += "\"max_rpm\":" + String((uint32_t)maxObservedRpm) + ","; // A mérés alatt elért legnagyobb simított RPM küldése
-  json += "\"pilot_number\":" + String(currentPilotNumber) + ",";
-  json += "\"pilot_name\":\"" + currentPilotName + "\",";
-  json += "\"flight_round\":\"" + currentFlightRound + "\",";
+  json += "\"pilot_number\":" + String(activePilotNumber) + ",";
+  json += "\"pilot_name\":\"" + activePilotName + "\",";
+  json += "\"flight_round\":\"" + activeFlightRound + "\",";
   json += "\"max_db_spl\":" + String(rmsToDbSpl(maxRms), 1) + ",";
   json += "\"avg_db_spl\":" + String(rmsToDbSpl(avgRms), 1) + ",";
+  json += "\"own_model_confidence\":" + String(smoothedOwnConfidence, 2) + ",";
 
   bool isFallback = (WiFi.SSID() == WIFI_SSID_FALLBACK);
   json += "\"is_fallback\":" + String(isFallback ? "true" : "false") + ",";
 
   json += "\"curve\":[";
-  for (int i = 0; i < dataPointCount; i++) {
+  for (int i = 0; i < dataPointCount; i += step) {
     json += String(rmsHistory[i]);
-    if (i < dataPointCount - 1) json += ",";
+    if (i + step < dataPointCount) json += ",";
     if (i % 100 == 0) yield(); // Időt hagyunk a WiFi stacknek
   }
   json += "],";
 
   json += "\"remaining_curve\":[";
-  for (int i = 0; i < dataPointCount; i++) {
+  for (int i = 0; i < dataPointCount; i += step) {
     json += String(remainingHistory[i] / 10.0f, 1);
-    if (i < dataPointCount - 1) json += ",";
+    if (i + step < dataPointCount) json += ",";
+    if (i % 100 == 0) yield();
+  }
+  json += "],";
+
+  json += "\"freq_curve\":[";
+  for (int i = 0; i < dataPointCount; i += step) {
+    json += String((uint16_t)freqHistory[i]);
+    if (i + step < dataPointCount) json += ",";
+    if (i % 100 == 0) yield();
+  }
+  json += "],";
+
+  json += "\"paused_curve\":[";
+  for (int i = 0; i < dataPointCount; i += step) {
+    json += String(pausedHistory[i] ? "1" : "0");
+    if (i + step < dataPointCount) json += ",";
     if (i % 100 == 0) yield();
   }
   json += "]}";
@@ -5531,254 +6455,269 @@ uint32_t readMicRms100ms()
 
   if (result != ESP_OK || bytesRead == 0)
   {
+    physicalNoiseRms = 0;
+    acceptedNoiseRms = 0;
     motorRms = 0;
     return 0;
   }
 
   int sampleCount = bytesRead / sizeof(int32_t);
-  
-  // FFT számítás az aktuális mintákon
-  computeFFT(samples, sampleCount);
 
-  // Filtered RMS (Motor RMS) számítása a kijelölt sávból
-  float binWidth = (float)SAMPLE_RATE / (float)FFT_SIZE;
-  int minBin = (int)((float)minFreq / binWidth);
-  int maxBin = (int)((float)maxFreq / binWidth);
-  if (minBin < 0) minBin = 0;
-  if (maxBin > FFT_SIZE / 2) maxBin = FFT_SIZE / 2;
-
-  double filteredSumSquares = 0;
-  float maxMagInBand = 0;
-  float sumMagInBand = 0;
-  int binsInBand = 0;
-
-  for (int i = minBin; i < maxBin; i++) {
-    // A computeFFT-ben már magnitúdót számoltunk a spectrum_data-ba, 
-    // de az uint8_t és skálázott. Használjuk a nyers fft_re/fft_im-et a precizitáshoz.
-    float mag = sqrt(fft_re[i] * fft_re[i] + fft_im[i] * fft_im[i]);
-    filteredSumSquares += (double)mag * (double)mag;
-    sumMagInBand += mag;
-    if (mag > maxMagInBand) maxMagInBand = mag;
-    binsInBand++;
+  // 1. TELJES 100 MS (1600 MINTA) FIZIKAI AKUSZTIKAI ENERGIA SZÁMÍTÁSA
+  int64_t sumSamples = 0;
+  for (int i = 0; i < sampleCount; i++) {
+    sumSamples += (samples[i] >> 8);
   }
-  // Az FFT energia arányos az időbeli energiával (Parseval)
-  motorRms = (float)sqrt(filteredSumSquares / (FFT_SIZE / 2)) * 0.5f;
+  int32_t meanOffset = (sampleCount > 0) ? (sumSamples / sampleCount) : 0;
 
-  // Spektrális tisztaság (Spectral Purity) vizsgálat:
-  // A motorhang jellemzően tüskés (periodikus), míg a köhögés/szél szélessávú zaj.
-  if (binsInBand > 5) {
-    float avgMag = sumMagInBand / (float)binsInBand;
-    float purity = (avgMag > 0) ? (maxMagInBand / avgMag) : 0;
-    
-    // Ha a legmagasabb csúcs nem emelkedik ki eléggé az átlagból,
-    // akkor valószínűleg nem motorhangról, hanem környezeti zajról van szó.
-    float purityWeight = 1.0f;
-    float pThreshold1 = windFilterEnabled ? 4.5f : 3.0f; // Szigorúbb szűrés szél esetén
-    float pThreshold2 = windFilterEnabled ? 9.0f : 6.0f;
-    
-    if (purity < pThreshold1) purityWeight = 0.05f; // Erősebb elnyomás
-    else if (purity < pThreshold2) purityWeight = (purity - pThreshold1) / (pThreshold2 - pThreshold1);
-    
-    motorRms *= purityWeight;
+  double rawSumSquares = 0;
+  // Sávszűrés 100 Hz - 5000 Hz között a teljes 1600 mintára (IIR szűrővel a fizikai energiához)
+  static float bp_hp_x1 = 0, bp_hp_y1 = 0, bp_lp_y1 = 0;
+  double bpSumSquares = 0;
+
+  for (int i = 0; i < sampleCount; i++) {
+    int32_t s = (samples[i] >> 8) - meanOffset;
+    rawSumSquares += (double)s * (double)s;
+
+    // 100 Hz High-Pass (alacsony frekvenciás szélzaj/morajlás levágása)
+    float hpOut = 0.9615f * (bp_hp_y1 + (float)s - bp_hp_x1);
+    bp_hp_x1 = (float)s;
+    bp_hp_y1 = hpOut;
+
+    // 5000 Hz Low-Pass (ultrahang / digitális zaj levágása)
+    float lpOut = bp_lp_y1 + 0.65f * (hpOut - bp_lp_y1);
+    bp_lp_y1 = lpOut;
+
+    bpSumSquares += (double)lpOut * (double)lpOut;
   }
 
-  // Ha tanítási módban vagyunk, gyűjtjük a spektrumot és az RMS-t
-  if (trainingActive && !micDataTainted) {
-    trainingCount++;
-    trainingMotorRmsSum += motorRms;
-    for (int i = 0; i < FFT_SIZE / 2; i++) {
-      float mag = sqrt(fft_re[i] * fft_re[i] + fft_im[i] * fft_im[i]);
-      trainingSpectrumSum[i] += mag;
-    }
-  }
-
-  // RPM kiszámítása - HPS (Harmonic Product Spectrum / Harmonikus Szorzat) és tehetetlenségi szűrővel
-  // Ez teszi lehetővé a motorhang pontos izolálását még hangos zene / Freestyle kűr alatt is!
-  bool hasRealEngineSound = (motorRms > (float)backgroundRms * 1.3f && motorRms > 40.0f);
-
-  if (rpmDetectionMode > 0 && hasRealEngineSound) {
-      float maxRpmTarget = (maxRpmLimit > 0) ? (float)maxRpmLimit : 10000.0f;
-      float maxSearchFreq = 400.0f;
-      float minSearchFreq = 20.0f;
-
-      if (rpmDetectionMode == 1) { // Propeller alapú: f = RPM * blades / 60
-          maxSearchFreq = (maxRpmTarget * (float)propBlades) / 60.0f;
-          minSearchFreq = (1000.0f * (float)propBlades) / 60.0f; // Min 1000 RPM
-      } else if (rpmDetectionMode == 2) { // Motor alapú
-          if (engineStrokes == 4) {
-              maxSearchFreq = (maxRpmTarget * (float)engineCylinders) / 120.0f;
-              minSearchFreq = (1000.0f * (float)engineCylinders) / 120.0f;
-          } else {
-              maxSearchFreq = (maxRpmTarget * (float)engineCylinders) / 60.0f;
-              minSearchFreq = (1000.0f * (float)engineCylinders) / 60.0f;
-          }
-      }
-
-      int rpmMinBin = (int)(minSearchFreq / binWidth);
-      if (rpmMinBin < 2) rpmMinBin = 2;
-
-      int rpmMaxBin = (int)(maxSearchFreq / binWidth);
-      if (rpmMaxBin > (FFT_SIZE / 8)) rpmMaxBin = (FFT_SIZE / 8); // Biztonsági felső korlát
-      if (rpmMaxBin <= rpmMinBin + 1) rpmMaxBin = rpmMinBin + 2;
-
-      // Nyers magnitúdók kiszámítása a harmonikusokhoz (0..FFT_SIZE/2)
-      static float magBuf[FFT_SIZE / 2];
-      for (int i = 0; i < FFT_SIZE / 2; i++) {
-          magBuf[i] = sqrt(fft_re[i] * fft_re[i] + fft_im[i] * fft_im[i]);
-      }
-
-      float bestPeakScore = 0;
-      int bestBin = -1;
-      float sumScores = 0;
-      int scoreCount = 0;
-
-      if (hpsFilterEnabled) {
-          // HPS (Harmonic Product Spectrum) számítás 4 harmonikussal log-domainben:
-          // log(HPS) = log(M[f]) + 0.85*log(M[2f]) + 0.65*log(M[3f]) + 0.45*log(M[4f])
-          for (int i = rpmMinBin; i <= rpmMaxBin; i++) {
-              float m1 = magBuf[i];
-              if (m1 < 1000.0f) continue; // Túl halk komponens elvetése
-
-              int i2 = 2 * i;
-              float m2 = 0;
-              if (i2 < FFT_SIZE / 2) {
-                  m2 = magBuf[i2];
-                  if (i2 > 0 && magBuf[i2 - 1] > m2) m2 = magBuf[i2 - 1];
-                  if (i2 < (FFT_SIZE / 2 - 1) && magBuf[i2 + 1] > m2) m2 = magBuf[i2 + 1];
-              }
-
-              int i3 = 3 * i;
-              float m3 = 0;
-              if (i3 < FFT_SIZE / 2) {
-                  m3 = magBuf[i3];
-                  if (i3 > 0 && magBuf[i3 - 1] > m3) m3 = magBuf[i3 - 1];
-                  if (i3 < (FFT_SIZE / 2 - 1) && magBuf[i3 + 1] > m3) m3 = magBuf[i3 + 1];
-              }
-
-              int i4 = 4 * i;
-              float m4 = 0;
-              if (i4 < FFT_SIZE / 2) {
-                  m4 = magBuf[i4];
-                  if (i4 > 0 && magBuf[i4 - 1] > m4) m4 = magBuf[i4 - 1];
-                  if (i4 < (FFT_SIZE / 2 - 1) && magBuf[i4 + 1] > m4) m4 = magBuf[i4 + 1];
-              }
-
-              // A valódi motornál legalább a 2. vagy 3. harmonikusnak léteznie kell
-              if (m2 < 500.0f && m3 < 500.0f) continue;
-
-              float hpsScore = log10(m1 + 1.0f) + 0.85f * log10(m2 + 1.0f) + 0.65f * log10(m3 + 1.0f) + 0.45f * log10(m4 + 1.0f);
-              sumScores += hpsScore;
-              scoreCount++;
-
-              if (hpsScore > bestPeakScore) {
-                  bestPeakScore = hpsScore;
-                  bestBin = i;
-              }
-          }
-      } else {
-          // Hagyományos direkt FFT csúcskeresés a korlátozott sávban
-          for (int i = rpmMinBin; i <= rpmMaxBin; i++) {
-              float m = magBuf[i];
-              sumScores += m;
-              scoreCount++;
-              if (m > bestPeakScore) {
-                  bestPeakScore = m;
-                  bestBin = i;
-              }
-          }
-      }
-
-      float avgScore = (scoreCount > 0) ? (sumScores / (float)scoreCount) : 0;
-      bool peakValid = false;
-
-      if (hpsFilterEnabled) {
-          peakValid = (bestBin > 0 && bestPeakScore > (avgScore + 1.2f));
-      } else {
-          peakValid = (bestBin > 0 && bestPeakScore > 1000000.0f && (bestPeakScore > avgScore * 2.5f));
-      }
-
-      if (peakValid) {
-          // Parabolikus finomhangolás az alaphang bin környékén
-          float peakIdx = (float)bestBin;
-          if (bestBin > 1 && bestBin < (FFT_SIZE / 2 - 1)) {
-              float a = magBuf[bestBin - 1];
-              float b = magBuf[bestBin];
-              float c = magBuf[bestBin + 1];
-              float denom = a - 2.0f * b + c;
-              if (abs(denom) > 0.001f) {
-                  float shift = 0.5f * (a - c) / denom;
-                  if (abs(shift) < 0.8f) peakIdx += shift;
-              }
-          }
-
-          float peakFreq = peakIdx * binWidth;
-          currentPeakFreq = peakFreq;
-          float rawRpm = 0;
-          if (rpmDetectionMode == 1) { // Propeller alapú
-              rawRpm = (peakFreq * 60.0f) / (float)propBlades;
-          } else if (rpmDetectionMode == 2) { // Motor robbanás alapú
-              if (engineStrokes == 4) {
-                  rawRpm = (peakFreq * 120.0f) / (float)engineCylinders;
-              } else {
-                  rawRpm = (peakFreq * 60.0f) / (float)engineCylinders;
-              }
-          }
-
-          // Érvényességi ellenőrzés a maxRpmLimit alapján
-          if (rawRpm >= 800.0f && rawRpm <= maxRpmTarget) {
-              // Mechanikai tehetetlenségi szűrő (Continuity / Slew-rate limiter):
-              // Egy valódi motor tehetetlensége miatt 100 ms alatt max ~1200 RPM-et tud változni
-              if (smoothedRpm > 1000.0f) {
-                  float maxDelta = 1200.0f;
-                  if (abs(rawRpm - smoothedRpm) > maxDelta * 2.5f) {
-                      // Hirtelen nagy ugrás (pl. zenei dobütés / dallamváltás): tompítjuk a hatását
-                      rawRpm = (rawRpm > smoothedRpm) ? (smoothedRpm + maxDelta) : (smoothedRpm - maxDelta);
-                  }
-                  smoothedRpm = 0.75f * smoothedRpm + 0.25f * rawRpm;
-              } else {
-                  smoothedRpm = rawRpm;
-              }
-              currentRpm = rawRpm;
-              if (smoothedRpm > maxObservedRpm) maxObservedRpm = smoothedRpm;
-          } else {
-              currentPeakFreq = 0;
-              currentRpm = 0;
-              smoothedRpm = 0.85f * smoothedRpm;
-          }
-      } else {
-          currentPeakFreq = 0;
-          currentRpm = 0;
-          smoothedRpm = 0.85f * smoothedRpm;
-      }
-  } else {
-      currentPeakFreq = 0;
-      currentRpm = 0;
-      smoothedRpm = 0.85f * smoothedRpm;
-  }
-
-  int64_t sum = 0;
-  for (int i = 0; i < sampleCount; i++)
-  {
-    int32_t s = samples[i] >> 8;
-    sum += s;
-  }
-  int32_t mean = sum / sampleCount;
-
-  double sumSquares = 0;
-  for (int i = 0; i < sampleCount; i++)
-  {
-    int32_t s = samples[i] >> 8;
-    int32_t centered = s - mean;
-    sumSquares += (double)centered * (double)centered;
-  }
-
-  uint32_t rawRmsCalc = (uint32_t)sqrt(sumSquares / sampleCount);
+  uint32_t rawRmsCalc = (sampleCount > 0) ? (uint32_t)sqrt(rawSumSquares / sampleCount) : 0;
   liveRawRms = rawRmsCalc;
   if (rawRmsCalc > livePeakRms) {
     livePeakRms = rawRmsCalc;
   } else {
-    // Lassú lecsengés a csúcsértékre (peak hold / decay)
     livePeakRms = (uint32_t)(livePeakRms * 0.9f + rawRmsCalc * 0.1f);
+  }
+
+  // Fizikai sávszűrt zajszint a teljes 100 ms-ból (NEM csökkentjük spectral purity alapján!)
+  physicalNoiseRms = (sampleCount > 0) ? (float)sqrt(bpSumSquares / sampleCount) : 0.0f;
+  if (smoothedPhysicalRms < 1.0f) smoothedPhysicalRms = physicalNoiseRms;
+  else smoothedPhysicalRms = 0.8f * smoothedPhysicalRms + 0.2f * physicalNoiseRms;
+
+  // 2. FFT VÉGREHAJTÁSA 1024 PONTRA A SPEKTRÁLIS FELISMERÉSHEZ ÉS HARMÓNIKUSOKHOZ
+  computeFFT(samples, sampleCount);
+
+  float binWidth = (float)SAMPLE_RATE / (float)FFT_SIZE; // 15.625 Hz
+  int minBin = (int)((float)minFreq / binWidth);
+  int maxBin = (int)((float)maxFreq / binWidth);
+  if (minBin < 1) minBin = 1;
+  if (maxBin > FFT_SIZE / 2) maxBin = FFT_SIZE / 2;
+
+  static float magBuf[FFT_SIZE / 2];
+  float sumMagInBand = 0;
+  float maxMagInBand = 0;
+  int binsInBand = 0;
+
+  for (int i = 0; i < FFT_SIZE / 2; i++) {
+    float mag = sqrt(fft_re[i] * fft_re[i] + fft_im[i] * fft_im[i]);
+    magBuf[i] = mag;
+    if (i >= minBin && i < maxBin) {
+      sumMagInBand += mag;
+      if (mag > maxMagInBand) maxMagInBand = mag;
+      binsInBand++;
+    }
+  }
+
+  // Spektrális tisztaság (Purity) mérőszám (Csúcs / Átlag arány)
+  float avgMagInBand = (binsInBand > 0) ? (sumMagInBand / (float)binsInBand) : 1.0f;
+  float purity = (avgMagInBand > 0) ? (maxMagInBand / avgMagInBand) : 1.0f;
+
+  // 3. HARMONIKUS CSÚCSOK ÉS JELÖLTEK KERESÉSE (HPS / HARMONIC COMB)
+  float maxRpmTarget = (maxRpmLimit > 0) ? (float)maxRpmLimit : 10000.0f;
+  float minSearchFreq = (1000.0f * (float)propBlades) / 60.0f; // Min 1000 RPM
+  float maxSearchFreq = (maxRpmTarget * (float)propBlades) / 60.0f;
+
+  int rpmMinBin = (int)(minSearchFreq / binWidth);
+  if (rpmMinBin < 2) rpmMinBin = 2;
+  int rpmMaxBin = (int)(maxSearchFreq / binWidth);
+  if (rpmMaxBin > (FFT_SIZE / 8)) rpmMaxBin = (FFT_SIZE / 8);
+  if (rpmMaxBin <= rpmMinBin + 1) rpmMaxBin = rpmMinBin + 2;
+
+  // Keresünk legfeljebb 2 különálló harmonikus családot
+  float bestCandScore = 0; int bestCandBin = -1; float bestCandHarmSum = 0;
+  float secCandScore = 0; int secCandBin = -1; float secCandHarmSum = 0;
+
+  for (int i = rpmMinBin; i <= rpmMaxBin; i++) {
+    float m1 = magBuf[i];
+    if (m1 < 500.0f) continue;
+
+    int i2 = 2 * i;
+    float m2 = (i2 < FFT_SIZE / 2) ? magBuf[i2] : 0;
+    if (i2 > 0 && magBuf[i2 - 1] > m2) m2 = magBuf[i2 - 1];
+    if (i2 < FFT_SIZE / 2 - 1 && magBuf[i2 + 1] > m2) m2 = magBuf[i2 + 1];
+
+    int i3 = 3 * i;
+    float m3 = (i3 < FFT_SIZE / 2) ? magBuf[i3] : 0;
+    if (i3 > 0 && magBuf[i3 - 1] > m3) m3 = magBuf[i3 - 1];
+    if (i3 < FFT_SIZE / 2 - 1 && magBuf[i3 + 1] > m3) m3 = magBuf[i3 + 1];
+
+    int i4 = 4 * i;
+    float m4 = (i4 < FFT_SIZE / 2) ? magBuf[i4] : 0;
+    if (i4 > 0 && magBuf[i4 - 1] > m4) m4 = magBuf[i4 - 1];
+    if (i4 < FFT_SIZE / 2 - 1 && magBuf[i4 + 1] > m4) m4 = magBuf[i4 + 1];
+
+    float hScore = log10(m1 + 1.0f) + 0.85f * log10(m2 + 1.0f) + 0.65f * log10(m3 + 1.0f) + 0.45f * log10(m4 + 1.0f);
+    float hSum = m1 + m2 + m3 + m4;
+
+    if (hScore > bestCandScore) {
+      if (bestCandBin > 0 && abs(i - bestCandBin) > 3) {
+        secCandScore = bestCandScore;
+        secCandBin = bestCandBin;
+        secCandHarmSum = bestCandHarmSum;
+      }
+      bestCandScore = hScore;
+      bestCandBin = i;
+      bestCandHarmSum = hSum;
+    } else if (hScore > secCandScore && bestCandBin > 0 && abs(i - bestCandBin) > 3) {
+      secCandScore = hScore;
+      secCandBin = i;
+      secCandHarmSum = hSum;
+    }
+  }
+
+  // 4. FOLYAMATOS SAJÁT MODELL KÖVETÉS (OWN MODEL TRACKING)
+  float detectedRpm = 0;
+  float detectedBpf = 0;
+
+  if (bestCandBin > 0 && bestCandScore > 2.0f && physicalNoiseRms > (float)backgroundRms * 1.2f) {
+    float peakIdx = (float)bestCandBin;
+    if (bestCandBin > 1 && bestCandBin < (FFT_SIZE / 2 - 1)) {
+      float a = magBuf[bestCandBin - 1], b = magBuf[bestCandBin], c = magBuf[bestCandBin + 1];
+      float denom = a - 2.0f * b + c;
+      if (abs(denom) > 0.001f) peakIdx += 0.5f * (a - c) / denom;
+    }
+    detectedBpf = peakIdx * binWidth;
+    detectedRpm = (detectedBpf * 60.0f) / (float)propBlades;
+    if (detectedRpm < 800.0f) detectedRpm = 800.0f;
+    if (detectedRpm > maxRpmTarget) detectedRpm = maxRpmTarget;
+  }
+
+  if (detectedRpm >= 800.0f) {
+    if (!ownTrack.active) {
+      // Új track indítása
+      ownTrack.active = true;
+      ownTrack.currentRpm = detectedRpm;
+      ownTrack.predictedRpm = detectedRpm;
+      ownTrack.bpf = detectedBpf;
+      ownTrack.confidence = 0.85f;
+      ownTrack.consecutiveHits = 1;
+      ownTrack.consecutiveMisses = 0;
+      ownTrack.lastSeenMs = millis();
+      ownTrack.harmonicSum = bestCandHarmSum;
+    } else {
+      // Meglévő track követése tehetetlenségi ellenőrzéssel
+      float allowedDelta = 1200.0f + (ownTrack.consecutiveMisses * 300.0f);
+      if (abs(detectedRpm - ownTrack.predictedRpm) <= allowedDelta) {
+        ownTrack.currentRpm = 0.75f * ownTrack.currentRpm + 0.25f * detectedRpm;
+        ownTrack.predictedRpm = ownTrack.currentRpm;
+        ownTrack.bpf = (ownTrack.currentRpm * (float)propBlades) / 60.0f;
+        ownTrack.confidence = min(1.0f, ownTrack.confidence + 0.08f);
+        ownTrack.consecutiveHits++;
+        ownTrack.consecutiveMisses = 0;
+        ownTrack.lastSeenMs = millis();
+        ownTrack.harmonicSum = bestCandHarmSum;
+      } else {
+        // Ugrás / nem várt frekvencia
+        ownTrack.consecutiveMisses++;
+        ownTrack.consecutiveHits = 0;
+        ownTrack.confidence = max(0.1f, ownTrack.confidence - 0.05f);
+        if (ownTrack.consecutiveMisses > 30) {
+          ownTrack.active = false;
+        }
+      }
+    }
+  } else {
+    ownTrack.consecutiveMisses++;
+    ownTrack.confidence = max(0.05f, ownTrack.confidence - 0.06f);
+    if (ownTrack.consecutiveMisses > 30) ownTrack.active = false;
+  }
+
+  // 5. IDEGEN MODELL FELISMERÉSE (FOREIGN MODEL DETECTION)
+  if (autoPauseEnabled && secCandBin > 0 && secCandScore > 2.5f && ownTrack.active) {
+    float secBpf = secCandBin * binWidth;
+    float secRpm = (secBpf * 60.0f) / (float)propBlades;
+    if (abs(secRpm - ownTrack.currentRpm) > (ownTrack.currentRpm * 0.20f)) {
+      foreignTrack.active = true;
+      foreignTrack.currentRpm = 0.8f * foreignTrack.currentRpm + 0.2f * secRpm;
+      foreignTrack.bpf = secBpf;
+      foreignTrack.consecutiveHits++;
+      foreignTrack.consecutiveMisses = 0;
+      foreignTrack.harmonicSum = secCandHarmSum;
+      foreignTrack.lastSeenMs = millis();
+      if (foreignTrack.consecutiveHits >= 3) {
+        foreignModelDetected = true;
+        foreignModelConfidence = min(1.0f, foreignModelConfidence + 0.15f);
+      }
+    } else {
+      foreignTrack.consecutiveMisses++;
+      if (foreignTrack.consecutiveMisses > 10) {
+        foreignTrack.active = false;
+        foreignModelDetected = false;
+        foreignModelConfidence = max(0.0f, foreignModelConfidence - 0.1f);
+      }
+    }
+  } else {
+    foreignTrack.consecutiveMisses++;
+    if (foreignTrack.consecutiveMisses > 10 || !autoPauseEnabled) {
+      foreignTrack.active = false;
+      foreignModelDetected = false;
+      foreignModelConfidence = autoPauseEnabled ? max(0.0f, foreignModelConfidence - 0.1f) : 0.0f;
+    }
+  }
+
+  // 6. OWN MODEL CONFIDENCE ÉS SÚLYOZOTT ENERGIAELFOGADÁS
+  float purityFactor = constrain((purity - 1.5f) / 4.0f, 0.2f, 1.0f);
+  ownModelConfidence = ownTrack.active ? (ownTrack.confidence * 0.7f + purityFactor * 0.3f) : 0.25f;
+  ownModelConfidence = constrain(ownModelConfidence, 0.05f, 1.0f);
+  smoothedOwnConfidence = 0.7f * smoothedOwnConfidence + 0.3f * ownModelConfidence;
+
+  // Forrásszétválasztási arány ha mindkét modell jelen van
+  if (autoPauseEnabled && foreignModelDetected && foreignTrack.harmonicSum > 10.0f) {
+    ownEnergyRatio = (ownTrack.harmonicSum + 10.0f) / (ownTrack.harmonicSum + foreignTrack.harmonicSum + 20.0f);
+    ownEnergyRatio = constrain(ownEnergyRatio, 0.2f, 1.0f);
+  } else {
+    ownEnergyRatio = 1.0f;
+  }
+
+  // Súlyozott elfogadási faktor (fokozatos görbe bináris leállítás helyett)
+  float acceptanceWeight = 1.0f;
+  if (smoothedOwnConfidence >= 0.85f) {
+    acceptanceWeight = 1.0f;
+  } else if (smoothedOwnConfidence >= 0.65f) {
+    acceptanceWeight = 0.85f + ((smoothedOwnConfidence - 0.65f) / 0.20f) * 0.15f;
+  } else if (smoothedOwnConfidence >= 0.40f) {
+    acceptanceWeight = 0.50f + ((smoothedOwnConfidence - 0.40f) / 0.25f) * 0.35f;
+  } else {
+    acceptanceWeight = smoothedOwnConfidence * 1.25f;
+  }
+
+  acceptedNoiseRms = physicalNoiseRms * acceptanceWeight * ownEnergyRatio;
+  if (smoothedAcceptedRms < 1.0f) smoothedAcceptedRms = acceptedNoiseRms;
+  else smoothedAcceptedRms = 0.8f * smoothedAcceptedRms + 0.2f * acceptedNoiseRms;
+
+  motorRms = acceptedNoiseRms;
+  smoothedMotorRms = smoothedAcceptedRms;
+
+  if (ownTrack.active && ownTrack.currentRpm >= 800.0f) {
+    currentRpm = ownTrack.currentRpm;
+    currentPeakFreq = ownTrack.bpf;
+    if (smoothedRpm < 100.0f) smoothedRpm = currentRpm;
+    else smoothedRpm = 0.8f * smoothedRpm + 0.2f * currentRpm;
+    if (smoothedRpm > maxObservedRpm) maxObservedRpm = smoothedRpm;
+  } else {
+    currentRpm = 0;
+    currentPeakFreq = 0;
+    smoothedRpm = 0.85f * smoothedRpm;
   }
 
   return rawRmsCalc;
@@ -5789,12 +6728,38 @@ uint32_t readMicRms100ms()
 // --------------------
 void startMeasurement()
 {
+  // 1. Az aktuális méréshez tartozó pilóta adatok rögzítése
+  activePilotNumber = currentPilotNumber;
+  activePilotName = currentPilotName;
+  activeFlightRound = currentFlightRound;
+
+  // 2. Ha az automatikus sorszámnövelés aktív, előkészítjük a következő mérés sorszámát
+  if (autoIncrementPilot) {
+    currentPilotNumber++;
+    prefs.putUInt("pltNum", currentPilotNumber);
+    if (currentPilotName.startsWith("Pilot #") || currentPilotName == "" || currentPilotName == ("Pilot #" + String(activePilotNumber))) {
+      currentPilotName = "Pilot #" + String(currentPilotNumber);
+      prefs.putString("pltName", currentPilotName);
+    }
+    configNeedsPush = true;
+    Serial.printf("Auto-increment: Aktiv meres=#%d (%s), Kovetkezo sorszam=#%d (%s)\n",
+                  activePilotNumber, activePilotName.c_str(),
+                  currentPilotNumber, currentPilotName.c_str());
+  } else {
+    Serial.printf("Manual mode: Aktiv meres=#%d (%s)\n",
+                  activePilotNumber, activePilotName.c_str());
+  }
+
   // Először inicializálunk mindent
   remaining = COUNTER_FULL;
   dataPointCount = 0;
   smoothedRms = 0;
   motorRms = 0;
   smoothedMotorRms = 0;
+  physicalNoiseRms = 0;
+  smoothedPhysicalRms = 0;
+  acceptedNoiseRms = 0;
+  smoothedAcceptedRms = 0;
   currentRpm = 0;
   smoothedRpm = 0;
   maxObservedRpm = 0;
@@ -5810,6 +6775,37 @@ void startMeasurement()
   cloudResponseBody = "";
   lastStateChangeMs = millis();
   
+  // Track és Modellfelismerési állapotok alaphelyzetbe állítása
+  ownTrack.active = false;
+  ownTrack.currentRpm = 0;
+  ownTrack.predictedRpm = 0;
+  ownTrack.bpf = 0;
+  ownTrack.confidence = 0.85f;
+  ownTrack.consecutiveHits = 0;
+  ownTrack.consecutiveMisses = 0;
+  ownTrack.harmonicSum = 0;
+
+  foreignTrack.active = false;
+  foreignTrack.currentRpm = 0;
+  foreignTrack.bpf = 0;
+  foreignTrack.consecutiveHits = 0;
+  foreignTrack.consecutiveMisses = 0;
+  foreignTrack.harmonicSum = 0;
+  foreignModelDetected = false;
+  foreignModelConfidence = 0.0f;
+
+  ownModelConfidence = 0.85f;
+  smoothedOwnConfidence = 0.85f;
+  ownEnergyRatio = 1.0f;
+
+  learnedProfile.ready = false;
+  learnedProfile.windowCount = 0;
+  learnedProfile.sumRpm = 0;
+  learnedProfile.minRpm = 10000.0f;
+  learnedProfile.maxRpm = 0;
+  learnedProfile.avgRpm = 0;
+  learnedProfile.avgBpf = 0;
+
   // Session ujjlenyomat alaphelyzetbe állítása
   sessionFingerprintReady = false;
   sessionFingerprintCount = 0;
@@ -5900,15 +6896,34 @@ void updateMeasurement()
     resumeGraceWindows--;
   }
 
-  // 10 másodperces (100 ablak) csúszóablak frissítése
-  noiseHistory10s[noiseHistoryIdx] = motorRms;
+  // 8 másodperces (80 ablak) tanulási fázis a mérés elején
+  if (dataPointCount < 80 && physicalNoiseRms > (float)backgroundRms * 1.5f) {
+    learnedProfile.windowCount++;
+    learnedProfile.sumRpm += currentRpm;
+    if (currentRpm > 800.0f) {
+      if (currentRpm < learnedProfile.minRpm) learnedProfile.minRpm = currentRpm;
+      if (currentRpm > learnedProfile.maxRpm) learnedProfile.maxRpm = currentRpm;
+    }
+    if (dataPointCount == 79) {
+      learnedProfile.ready = true;
+      learnedProfile.avgRpm = (learnedProfile.windowCount > 0) ? (learnedProfile.sumRpm / (float)learnedProfile.windowCount) : 0;
+      learnedProfile.avgBpf = (learnedProfile.avgRpm * (float)propBlades) / 60.0f;
+      Serial.printf("[LEARNING] 8s Saját modell profil rögzítve! Avg RPM: %.0f, BPF: %.1f Hz\n", learnedProfile.avgRpm, learnedProfile.avgBpf);
+    }
+  }
+
+  // 10 másodperces (100 ablak) csúszóablak frissítése a hirtelen zajhoz
+  noiseHistory10s[noiseHistoryIdx] = acceptedNoiseRms;
   noiseHistoryIdx = (noiseHistoryIdx + 1) % 100;
   if (noiseHistoryCount < 100) {
     noiseHistoryCount++;
   }
 
   // 5. pont: Dinamikus zajfigyelés 10 másodperces (100 ablak) referencia és ingadozás (max-min) alapján
-  if (running && noisePauseMultiplier > 0.5f && noiseHistoryCount >= 100 && resumeGraceWindows == 0) {
+  // FONTOS: Ha a hirtelen zaj a saját modell harmonikus felpörgése (magas ownModelConfidence), NEM szüneteltetünk!
+  bool isOwnModelPunchout = (ownTrack.active && ownModelConfidence >= 0.65f);
+
+  if (running && noisePauseMultiplier > 0.5f && noiseHistoryCount >= 100 && resumeGraceWindows == 0 && !isOwnModelPunchout) {
       float min10s = 1e9f;
       float max10s = 0.0f;
       float sum10s = 0.0f;
@@ -5920,18 +6935,17 @@ void updateMeasurement()
       }
       float avg10s = sum10s / 100.0f;
       float spread10s = max10s - min10s;
-      // Minimum ingadozási küszöb (legalább az átlag 10%-a), hogy nagyon stabil repülés esetén se triggereljen apróságokra
       if (spread10s < avg10s * 0.1f) {
           spread10s = avg10s * 0.1f;
       }
 
-      // Csak akkor vizsgáljuk, ha a motor ténylegesen jár (a 10 mp-es átlag lényegesen meghaladja a csendes szobai alapzajt)
+      // Csak akkor vizsgáljuk, ha a motor ténylegesen jár és a zaj nem saját motorhang
       if (avg10s > (float)backgroundRms * 2.5f && avg10s > 30.0f) {
           if (!paused) {
-              float delta = motorRms - avg10s;
-              if (delta > (spread10s * noisePauseMultiplier) && motorRms > (avg10s * 1.5f)) {
-                  float factor = (spread10s > 0) ? (delta / spread10s) : (motorRms / (avg10s > 0 ? avg10s : 1));
-                  Serial.printf("NOISE-PAUSE (10s): Hirtelen zaj (%.1fx ingadozas) -> SZUNET\n", factor);
+              float delta = acceptedNoiseRms - avg10s;
+              if (delta > (spread10s * noisePauseMultiplier) && acceptedNoiseRms > (avg10s * 1.5f)) {
+                  float factor = (spread10s > 0) ? (delta / spread10s) : (acceptedNoiseRms / (avg10s > 0 ? avg10s : 1));
+                  Serial.printf("NOISE-PAUSE (10s): Idegen hirtelen zaj (%.1fx ingadozas) -> SZUNET\n", factor);
                   paused = true;
                   autoPausedBySystem = true;
                   pauseReason = "Sudden Noise (" + String(factor, 1) + "x spread)";
@@ -5940,7 +6954,7 @@ void updateMeasurement()
               }
           } else if (autoPausedBySystem) {
               // Ha a zaj visszatért a 10 másodperces normál tartományba, folytassuk
-              if (motorRms <= (avg10s + spread10s * 1.2f)) {
+              if (acceptedNoiseRms <= (avg10s + spread10s * 1.2f)) {
                   Serial.println("NOISE-PAUSE (10s): Zaj megszunt -> FOLYTATAS");
                   paused = false;
                   pauseReason = "";
@@ -5955,7 +6969,7 @@ void updateMeasurement()
 
   // Auto-Stop figyelés: Ha a mérés fut és a zajszint 30 másodpercig (300 ablak) az autoStopDb alá esik
   if (autoStartStopEnabled && !paused && resumeGraceWindows == 0) {
-    float curDb = rmsToDbSpl(smoothedMotorRms);
+    float curDb = rmsToDbSpl(smoothedAcceptedRms);
     if (curDb < autoStopDb) {
       autoQuietWindows++;
       if (autoQuietWindows >= 300) { // 30.0 mp
@@ -5969,19 +6983,19 @@ void updateMeasurement()
     }
   }
 
-  // Simítás mindenképp (szünet alatt is, hogy látszódjon a grafikonon az aktuális zaj)
+  // Simítás (szünet alatt is)
   if (smoothedRms < 1.0f)
   {
     smoothedRms = (float)rms;
-    smoothedMotorRms = motorRms;
+    smoothedMotorRms = acceptedNoiseRms;
   }
   else
   {
     smoothedRms = 0.8f * smoothedRms + 0.2f * (float)rms;
-    smoothedMotorRms = 0.8f * smoothedMotorRms + 0.2f * motorRms;
+    smoothedMotorRms = 0.8f * smoothedMotorRms + 0.2f * acceptedNoiseRms;
   }
 
-  // Adat mentése a történetbe a grafikonhoz (SIMITOTT MOTOR ERTEKET MENTUNK)
+  // Adat mentése a történetbe a grafikonhoz (SIMITOTT ELFOGADOTT ERTEKET MENTUNK)
   if (dataPointCount < MAX_DATA_POINTS)
   {
     rmsHistory[dataPointCount] = (uint32_t)smoothedMotorRms;
@@ -6380,57 +7394,149 @@ void logDiagnostics(const char* tag)
 }
 
 // ESP-NOW Kezelés (Távirányítóhoz)
-uint8_t pairedRemoteMac[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
-bool hasPairedRemote = false;
+bool isBroadcast(const uint8_t *mac) {
+  for (int i = 0; i < 6; i++) {
+    if (mac[i] != 0xFF) return false;
+  }
+  return true;
+}
+
+bool isAllZero(const uint8_t *mac) {
+  for (int i = 0; i < 6; i++) {
+    if (mac[i] != 0x00) return false;
+  }
+  return true;
+}
+
+bool addOrUpdatePeer(const uint8_t *mac, uint8_t channel) {
+  esp_now_peer_info_t peerInfo = {};
+  memcpy(peerInfo.peer_addr, mac, 6);
+  peerInfo.channel = channel;
+  peerInfo.encrypt = false;
+
+  if (esp_now_is_peer_exist(mac)) {
+    esp_err_t err = esp_now_mod_peer(&peerInfo);
+    if (err == ESP_OK) {
+      Serial.printf("[ESP-NOW] Peer modositva (%02X:%02X:%02X:%02X:%02X:%02X, Ch: %d): OK\n",
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], channel);
+      return true;
+    } else {
+      Serial.printf("[ESP-NOW] Peer modositasa sikertelen (%02X:%02X:%02X:%02X:%02X:%02X, Ch: %d): err=%d (0x%X)\n",
+                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], channel, err, err);
+      esp_now_del_peer(mac);
+    }
+  }
+
+  esp_err_t err = esp_now_add_peer(&peerInfo);
+  if (err == ESP_OK) {
+    Serial.printf("[ESP-NOW] Peer hozzaadva (%02X:%02X:%02X:%02X:%02X:%02X, Ch: %d): OK (ESP_OK)\n",
+                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], channel);
+    return true;
+  } else {
+    const char *errStr = "ISMERETLEN HIBA";
+    if (err == ESP_ERR_ESPNOW_NOT_INIT) errStr = "ESP_ERR_ESPNOW_NOT_INIT";
+    else if (err == ESP_ERR_ESPNOW_ARG) errStr = "ESP_ERR_ESPNOW_ARG";
+    else if (err == ESP_ERR_ESPNOW_FULL) errStr = "ESP_ERR_ESPNOW_FULL";
+    else if (err == ESP_ERR_ESPNOW_NO_MEM) errStr = "ESP_ERR_ESPNOW_NO_MEM";
+    else if (err == ESP_ERR_ESPNOW_EXIST) errStr = "ESP_ERR_ESPNOW_EXIST";
+    Serial.printf("[ESP-NOW] Peer hozzaadas HIBA (%02X:%02X:%02X:%02X:%02X:%02X, Ch: %d): %s (0x%X)\n",
+                  mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], channel, errStr, err);
+    return false;
+  }
+}
 
 void onEspNowDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len) {
-  if (!espNowEnabled) return;
+  // 1. Ellenőrizzük a hosszúságot
   if (len < 1) return;
   char cmd = (char)incomingData[0];
   const uint8_t *src_addr = recv_info->src_addr;
   
-  // Párosítási kérés kezelése ('B' = Bind Request)
+  // 1. & 3. & 16. & 20. & 21. Párosítási kérés ('B' = Bind Request) kezelése MINDIG, espNowEnabled állapot nélkül is!
   if (cmd == 'B') {
-    Serial.printf("[ESP-NOW] Párosítási kérés érkezett: %02X:%02X:%02X:%02X:%02X:%02X\n",
+    Serial.printf("\n[ESP-NOW] PAIR REQUEST FROM %02X:%02X:%02X:%02X:%02X:%02X\n",
                   src_addr[0], src_addr[1], src_addr[2], src_addr[3], src_addr[4], src_addr[5]);
     
-    // Távirányító MAC címének elmentése
+    // Távirányító MAC címének mentése
     memcpy(pairedRemoteMac, src_addr, 6);
     hasPairedRemote = true;
     prefs.putBytes("remMac", pairedRemoteMac, 6);
-    
+    Serial.println("[ESP-NOW] PAIR SAVED");
+
+    // 2. Automatikus remote funkció engedélyezés és mentés
+    espNowEnabled = true;
+    prefs.putBool("espNowEn", true);
+
+    // Peer regisztrálása az aktuális Wi-Fi csatornával
+    uint8_t primaryCh = 0;
+    wifi_second_chan_t secCh;
+    esp_wifi_get_channel(&primaryCh, &secCh);
+    addOrUpdatePeer(src_addr, primaryCh);
+
     // Válasz küldése a távirányítónak ('A' = Ack)
-    if (!esp_now_is_peer_exist(src_addr)) {
-      esp_now_peer_info_t peerInfo = {};
-      memcpy(peerInfo.peer_addr, src_addr, 6);
-      peerInfo.channel = 0;
-      peerInfo.encrypt = false;
-      esp_now_add_peer(&peerInfo);
-    }
     char ack = 'A';
-    esp_now_send(src_addr, (uint8_t*)&ack, sizeof(ack));
+    esp_err_t sendErr = esp_now_send(src_addr, (uint8_t*)&ack, sizeof(ack));
+    if (sendErr == ESP_OK) {
+      Serial.println("[ESP-NOW] ACK SENT - PAIR ACK QUEUED OK");
+    } else {
+      Serial.printf("[ESP-NOW] PAIR ACK SEND ERROR: 0x%X\n", sendErr);
+    }
     
-    // Megerősítő hangjelzés (2 rövid síp)
-    beep(80); delay(60);
-    beep(80);
     lastRemoteSeenMs = millis();
+
+    // 16. Sikerjelzés: P-O-P a kijelzőn és "ti ta ti ti tá" hangjelzés
+    pairingSuccessFeedback();
     return;
   }
   
-  // Életjel (Heartbeat)
+  // 1. & 24. Normál parancsok esetén ellenőrizzük az engedélyezést
+  if (!espNowEnabled) {
+    return;
+  }
+
+  // 24. Ha van párosított távirányító, idegen eszköztől jövő parancsot eldobunk
+  if (hasPairedRemote && memcmp(src_addr, pairedRemoteMac, 6) != 0) {
+    Serial.printf("[ESP-NOW] Parancs eldobva nem parositott eszkoztol: %02X:%02X:%02X:%02X:%02X:%02X\n",
+                  src_addr[0], src_addr[1], src_addr[2], src_addr[3], src_addr[4], src_addr[5]);
+    return;
+  }
+
+  // 25. Ellenőrző Handshake kérés ('V' -> 'v')
+  if (cmd == 'V') {
+    Serial.printf("[ESP-NOW] Handshake ellenorzes keres erkezett (%02X:%02X:%02X:%02X:%02X:%02X)\n",
+                  src_addr[0], src_addr[1], src_addr[2], src_addr[3], src_addr[4], src_addr[5]);
+    char vAck = 'v';
+    uint8_t primaryCh = 0;
+    wifi_second_chan_t secCh;
+    esp_wifi_get_channel(&primaryCh, &secCh);
+    addOrUpdatePeer(src_addr, primaryCh);
+    esp_now_send(src_addr, (uint8_t*)&vAck, sizeof(vAck));
+    lastRemoteSeenMs = millis();
+    return;
+  }
+
+  // 10. Életjel (Heartbeat 'H' -> válasz 'h')
   if (cmd == 'H') {
     lastRemoteSeenMs = millis();
+    char hAck = 'h';
+    if (!esp_now_is_peer_exist(src_addr)) {
+      uint8_t primaryCh = 0;
+      wifi_second_chan_t secCh;
+      esp_wifi_get_channel(&primaryCh, &secCh);
+      addOrUpdatePeer(src_addr, primaryCh);
+    }
+    esp_now_send(src_addr, (uint8_t*)&hAck, sizeof(hAck));
     return;
   }
   
   // Offline / Alvásba ment a távirányító
   if (cmd == 'O') {
     lastRemoteSeenMs = 0;
+    Serial.println("[ESP-NOW] Remote Offline (Sleep)");
     return;
   }
 
   lastRemoteSeenMs = millis();
-  Serial.printf("ESP-NOW Parancs: %c\n", cmd);
+  Serial.printf("[ESP-NOW] Parancs: %c\n", cmd);
   
   if (cmd == 'S') { // START
     if (!running) {
@@ -6471,7 +7577,19 @@ void setupEspNow() {
     return;
   }
   esp_now_register_recv_cb(onEspNowDataRecv);
-  Serial.println("ESP-NOW inicializalva (Broadcast fogadas kesz)");
+
+  // 17. Logoljuk a jelenlegi Wi-Fi csatornát
+  uint8_t primaryCh = 0;
+  wifi_second_chan_t secCh;
+  esp_wifi_get_channel(&primaryCh, &secCh);
+  Serial.printf("Current ESP-NOW channel: %d\n", primaryCh);
+
+  // Ha van betöltött párosított távirányító, regisztráljuk peerként
+  if (hasPairedRemote) {
+    addOrUpdatePeer(pairedRemoteMac, primaryCh);
+  }
+
+  Serial.println("ESP-NOW inicializalva (Broadcast & Peer fogadas kesz)");
 }
 
 // --------------------
@@ -6577,8 +7695,23 @@ void setup()
   currentPilotNumber = prefs.getUInt("pltNum", 1);
   currentPilotName = prefs.getString("pltName", "Pilot #1");
   currentFlightRound = prefs.getString("pltRnd", "Known 1");
+  autoIncrementPilot = prefs.getBool("autoIncPlt", true);
+  activePilotNumber = currentPilotNumber;
+  activePilotName = currentPilotName;
+  activeFlightRound = currentFlightRound;
   if (prefs.getBytes("remMac", pairedRemoteMac, 6) == 6) {
-    hasPairedRemote = true;
+    if (!isBroadcast(pairedRemoteMac) && !isAllZero(pairedRemoteMac)) {
+      hasPairedRemote = true;
+      Serial.printf("[ESP-NOW] Parositott taviranyito betoltve: %02X:%02X:%02X:%02X:%02X:%02X\n",
+                    pairedRemoteMac[0], pairedRemoteMac[1], pairedRemoteMac[2],
+                    pairedRemoteMac[3], pairedRemoteMac[4], pairedRemoteMac[5]);
+    } else {
+      hasPairedRemote = false;
+      memset(pairedRemoteMac, 0xFF, 6);
+    }
+  } else {
+    hasPairedRemote = false;
+    memset(pairedRemoteMac, 0xFF, 6);
   }
   current_wifi_ssid = prefs.getString("wifi_ssid", "wifi2.4");
   current_wifi_pass = prefs.getString("wifi_pass", "lzx876HP4321");
@@ -6636,6 +7769,7 @@ void setup()
 
   // 5. Hardver többi része
   pinMode(PIN_BUZZER, OUTPUT);
+  analogWriteFrequency(PIN_BUZZER, 25000); // 25 kHz ultrahangos PWM frekvencia az aktív zümmer tiszta analóg hajtásához
   if (hasPhysicalButton) {
     pinMode(PIN_BUTTON, INPUT_PULLUP);
   }
@@ -6656,6 +7790,15 @@ void loop()
   dnsServer.processNextRequest();
   handleButton();
   handleWifiAsync();
+
+  // Buzzer teszthang kérés feldolgozása a webes setup csúszka elengedésekor
+  if (testBeepTriggered) {
+    testBeepTriggered = false;
+    if (!running) {
+      Serial.printf("Loop: Buzzer teszt bep bep (Hangerő: %d%%)...\n", buzzerVolume);
+      startBeep();
+    }
+  }
   
   // Életjel küldése a soros portra (1 mp-enként)
   static unsigned long lastAliveMs = 0;

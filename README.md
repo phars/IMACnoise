@@ -128,8 +128,46 @@ A készülék kétirányú szinkronizációt végez a felhővel:
 1. **Induláskor:** Lekéri az aktuális beállításokat a `device_config` táblából.
 2. **Tanítás vagy Mentés után:** Azonnal feltölti az új paramétereket a felhőbe.
 
-**Fontos:** Ha a felhőben nem látod az új mezőket, futtasd le az alábbi SQL parancsot a Supabase SQL Editorában:
+## Fejlett Akusztikai Mérési és Modellkövetési Algoritmus (2026)
+
+1. **Teljes 100 ms-os mérési blokk (1600 minta) integrálása:**
+   - A fizikai zajenergia (`physicalNoiseRms`) a teljes 1600 minta digitális sávszűrt energiájából számítódik (nem csak az 1024 pontos FFT szeletből).
+   - A spektrális tisztaság (Spectral Purity) nem csökkenti agresszíven a fizikai zajszintet.
+
+2. **Fizikai zaj és Modellfelismerés szétválasztása:**
+   - `PhysicalNoiseEnergy`: a teljes akusztikai energia.
+   - `OwnModelConfidence`: valószínűségi mutató ($0.0 - 1.0$), amely a BPF és harmonikus fésű követéséből adódik.
+   - `AcceptedEnergy = PhysicalNoiseEnergy * Weight * OwnEnergyRatio`.
+
+3. **Folyamatos Saját Modell Követés (Own Model Tracking):**
+   - A rendszer folyamatosan követi a légcsavartoll frekvenciát ($\text{BPF} = \text{RPM} \times \text{tollak} / 60$) és annak $1\times, 2\times, 3\times, 4\times$ felharmonikusait a motor tehetetlenségi modelljével.
+
+4. **Idegen Modell Detektálás és Forrásszétválasztás:**
+   - Ha egy másik starthelyről repülő gép hangja is behallatszik, a rendszer felismeri a második harmonikus családot (`foreignModelDetected`), és a spektrális energiahányados (`ownEnergyRatio`) alapján szétválasztja a két gép hangját.
+
+5. **Helyi Előzmények, Két Repülés Összehasonlítása és Diktálás:**
+   - A Flash tárhelyen tárolt `History` fülön bármelyik korábbi repülés visszanézhető és letölthető CSV formátumban.
+   - Két repülés egymásra vetítése (Dual Overlay) és Delta statisztikák.
+   - Diktáló mikrofon (Web Speech API) a pilóta nevének és adatainak hangalapú rögzítéséhez.
+
+**Fontos:** Ha a felhőben nem látod az új mezőket, vagy feltöltési hibát kapsz (`PGRST204: Could not find column ... in the schema cache`), futtasd le az alábbi SQL parancsokat a Supabase irányítópulton az **SQL Editor** menüpontban (vagy a `supabase_schema.sql` fájl tartalmát):
+
 ```sql
+-- 1. 'measurements' tábla oszlopainak frissítése:
+ALTER TABLE measurements 
+ADD COLUMN IF NOT EXISTS pilot_number INTEGER,
+ADD COLUMN IF NOT EXISTS pilot_name TEXT,
+ADD COLUMN IF NOT EXISTS flight_round TEXT,
+ADD COLUMN IF NOT EXISTS max_db_spl NUMERIC,
+ADD COLUMN IF NOT EXISTS avg_db_spl NUMERIC,
+ADD COLUMN IF NOT EXISTS own_model_confidence NUMERIC,
+ADD COLUMN IF NOT EXISTS max_rpm NUMERIC,
+ADD COLUMN IF NOT EXISTS background_rms NUMERIC,
+ADD COLUMN IF NOT EXISTS is_fallback BOOLEAN DEFAULT FALSE,
+ADD COLUMN IF NOT EXISTS curve JSONB,
+ADD COLUMN IF NOT EXISTS remaining_curve JSONB;
+
+-- 2. 'device_config' tábla oszlopainak frissítése:
 ALTER TABLE device_config 
 ADD COLUMN IF NOT EXISTS trained_rms_0 NUMERIC,
 ADD COLUMN IF NOT EXISTS trained_rms_1 NUMERIC,
