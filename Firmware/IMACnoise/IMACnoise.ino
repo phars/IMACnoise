@@ -543,35 +543,39 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>IMACnoise - Admin Panel</title>
     <style>
-        body { font-family: sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 4px 6px 20px 6px; }
-        .container { max-width: 500px; margin: auto; }
-        h1 { color: #00e676; text-align: center; font-size: 1.0em; margin: 1px 0 3px 0; letter-spacing: 0.5px; }
-        .card { background: #1e1e1e; padding: 6px 8px; border-radius: 8px; margin-bottom: 5px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
+        body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; background: #121212; color: #e0e0e0; margin: 0; padding: 4px 6px 20px 6px; box-sizing: border-box; }
+        .container { max-width: 520px; margin: auto; transition: max-width 0.2s ease; }
+        .header-bar { display: flex; justify-content: space-between; align-items: center; margin: 2px 0 6px 0; }
+        h1 { color: #00e676; text-align: center; font-size: 1.1em; margin: 0; letter-spacing: 0.5px; }
+        .kiosk-btn { background: #222; border: 1px solid #444; color: #aaa; padding: 4px 8px; border-radius: 6px; font-size: 0.8em; cursor: pointer; display: flex; align-items: center; gap: 4px; }
+        .kiosk-btn:hover { color: #00e676; border-color: #00e676; }
+        .card { background: #1e1e1e; padding: 8px 10px; border-radius: 8px; margin-bottom: 6px; box-shadow: 0 4px 6px rgba(0,0,0,0.3); }
         .stats { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
         .stat-item { background: #2c2c2c; padding: 6px; border-radius: 5px; text-align: center; font-size: 0.85em; }
         .stat-value { font-size: 1.05em; font-weight: bold; color: #00e676; display: block; }
         .score-display { text-align: center; margin: 2px 0 4px 0; }
         .score-label { font-size: 0.65em; color: #888; margin-bottom: 0; letter-spacing: 1px; font-weight: bold; line-height: 1; }
-        .score-big { font-size: 3.4em; font-weight: bold; color: #ff9800; line-height: 0.92; transition: all 0.3s ease; margin: 0; }
+        .score-big { font-size: 3.4em; font-weight: bold; color: #ff9800; line-height: 0.92; transition: all 0.3s ease; margin: 0; font-variant-numeric: tabular-nums; }
         .blink { animation: blink 1s infinite; }
         @keyframes blink { 0% { opacity: 1; } 50% { opacity: 0% } 100% { opacity: 1; } }
-        .tabs { display: flex; margin-bottom: 4px; border-bottom: 1px solid #333; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; white-space: nowrap; }
+        .tabs { display: flex; margin-bottom: 6px; border-bottom: 1px solid #333; overflow-x: auto; -webkit-overflow-scrolling: touch; scrollbar-width: none; white-space: nowrap; gap: 2px; }
         .tabs::-webkit-scrollbar { display: none; }
-        .tab { flex: 0 0 auto; padding: 3px 7px; text-align: center; cursor: pointer; color: #888; border-bottom: 2px solid transparent; -webkit-tap-highlight-color: transparent; user-select: none; font-size: 0.8em; }
-        .tab.active { color: #00e676; border-bottom-color: #00e676; font-weight: bold; }
+        .tab { flex: 0 0 auto; padding: 5px 9px; text-align: center; cursor: pointer; color: #888; border-bottom: 2px solid transparent; -webkit-tap-highlight-color: transparent; user-select: none; font-size: 0.82em; font-weight: 500; border-radius: 4px 4px 0 0; }
+        .tab.active { color: #00e676; border-bottom-color: #00e676; font-weight: bold; background: rgba(0, 230, 118, 0.08); }
         .content { display: none; }
         .content.active { display: block; }
         canvas { width: 100%; height: 280px; background: #1a1a1a; border-radius: 5px; margin-top: 3px; }
         .chart-container { display: flex; gap: 6px; align-items: stretch; margin-top: 2px; height: 280px; width: 100%; box-sizing: border-box; }
-        .chart-box { flex: 1; min-width: 0; height: 280px; position: relative; }
-        .chart-box canvas { width: 100% !important; height: 280px !important; min-height: 280px; display: block; margin-top: 0; }
-        .meter-box { width: 28px; height: 280px; background: #151515; border-radius: 5px; border: 1px solid #333; display: flex; flex-direction: column; align-items: center; padding: 4px 2px; position: relative; box-sizing: border-box; }
+        .chart-box { flex: 1; min-width: 0; height: 100%; position: relative; }
+        .chart-box canvas { width: 100% !important; height: 100% !important; min-height: 280px; display: block; margin-top: 0; }
+        .meter-box { width: 30px; height: 100%; background: #151515; border-radius: 5px; border: 1px solid #333; display: flex; flex-direction: column; align-items: center; padding: 4px 2px; position: relative; box-sizing: border-box; }
         .meter-track { width: 12px; flex: 1; background: #222; border-radius: 4px; position: relative; overflow: hidden; display: flex; flex-direction: column; justify-content: flex-end; }
         .meter-fill { width: 100%; height: 0%; background: #00e676; border-radius: 4px; transition: height 0.15s ease, background 0.15s ease; }
         .meter-ref-line { position: absolute; left: 0; right: 0; height: 2px; background: #f44336; z-index: 2; box-shadow: 0 0 3px #f44336; }
         .meter-label { font-size: 7px; color: #888; text-align: center; margin-top: 2px; writing-mode: vertical-rl; transform: rotate(180deg); letter-spacing: 1px; }
         .meter-val { font-size: 7px; color: #fff; font-weight: bold; margin-bottom: 1px; text-align: center; }
-        .btn { background: #00e676; color: black; border: none; padding: 8px 12px; border-radius: 6px; cursor: pointer; width: 100%; font-size: 0.9em; font-weight: bold; margin-top: 4px; -webkit-user-select: none; -webkit-touch-callout: none; user-select: none; }
+        .btn { background: #00e676; color: black; border: none; padding: 9px 12px; border-radius: 6px; cursor: pointer; width: 100%; font-size: 0.9em; font-weight: bold; margin-top: 4px; -webkit-user-select: none; -webkit-touch-callout: none; user-select: none; touch-action: manipulation; }
+        .btn:active { transform: scale(0.98); }
         .btn-stop { background: #f44336; color: #fff; }
         .btn-pause { background: #ff9800; color: #fff; }
         .btn-group { display: flex; gap: 8px; margin-top: 4px; }
@@ -579,13 +583,74 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         .btn-save { background: #2196F3; color: white; margin-top: 15px; }
         .form-group { margin-bottom: 10px; }
         label { display: block; margin-bottom: 3px; font-size: 0.85em; color: #aaa; }
-        input, select { width: 100%; padding: 8px; background: #2c2c2c; border: 1px solid #444; border-radius: 5px; color: white; box-sizing: border-box; }
+        input, select { width: 100%; padding: 8px; background: #2c2c2c; border: 1px solid #444; border-radius: 5px; color: white; box-sizing: border-box; font-size: 14px; }
         .info { font-size: 0.75em; color: #888; margin-top: 3px; }
+        
+        .live-grid { display: flex; flex-direction: column; }
+        .tablet-grid-2 { display: block; }
+        .tablet-grid-3 { display: block; }
+
+        /* ====== IPAD & TABLET RESPONSIVE STYLES (>= 768px) ====== */
+        @media (min-width: 768px) {
+            body { padding: 12px 18px 30px 18px; }
+            .container { max-width: 1180px; }
+            .header-bar { margin: 4px 0 10px 0; }
+            h1 { font-size: 1.45em; letter-spacing: 1px; text-align: left; }
+            .tabs { gap: 6px; margin-bottom: 12px; border-bottom: 2px solid #2a2a2a; }
+            .tab { font-size: 0.95em; padding: 8px 16px; border-radius: 6px 6px 0 0; }
+            .card { padding: 12px 14px; border-radius: 10px; margin-bottom: 10px; }
+            
+            /* Live Dashboard: 2-column layout */
+            .live-grid { display: grid; grid-template-columns: 340px 1fr; gap: 14px; align-items: stretch; }
+            .live-col-left { display: flex; flex-direction: column; gap: 8px; }
+            .live-col-left .score-display { padding: 12px 14px; margin-bottom: 0; }
+            .score-big { font-size: 4.8em; }
+            .score-label { font-size: 0.85em; }
+            #active-pilot-badge { font-size: 1.15em !important; }
+            #status-val-small { font-size: 0.95em !important; }
+            #rpm-val-display { font-size: 0.95em !important; }
+            #model-diag-badge span { font-size: 0.85em; padding: 4px 8px; border-radius: 6px; }
+            .live-col-left .btn { padding: 14px 16px; font-size: 1.1em; border-radius: 8px; }
+            
+            .live-col-right { display: flex; flex-direction: column; }
+            .live-col-right .card { height: 100%; box-sizing: border-box; margin-bottom: 0; display: flex; flex-direction: column; }
+            .chart-container { height: 420px; flex: 1; }
+            .chart-box canvas { min-height: 420px; }
+            .meter-box { width: 44px; padding: 6px 3px; }
+            .meter-track { width: 16px; }
+            .meter-val { font-size: 10px; margin-bottom: 2px; }
+            .meter-label { font-size: 9px; margin-top: 4px; }
+            
+            /* Multi-column grids for other tabs */
+            .tablet-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+            .tablet-grid-3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 12px; }
+            
+            /* History & Spectrum & Doppler */
+            #spectrum canvas, #doppler canvas, #histChart { height: 400px !important; }
+            .history-split { display: grid; grid-template-columns: 1fr 1.2fr; gap: 14px; }
+            
+            /* Admin forms */
+            .form-grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
+            input, select { padding: 10px 12px; font-size: 15px; }
+        }
+
+        /* Large Tablets / iPad Pro / Desktop (>= 1024px) */
+        @media (min-width: 1024px) {
+            .container { max-width: 1360px; }
+            .live-grid { grid-template-columns: 380px 1fr; gap: 18px; }
+            .score-big { font-size: 5.6em; }
+            .chart-container { height: 480px; }
+            .chart-box canvas { min-height: 480px; }
+            #spectrum canvas, #doppler canvas, #histChart { height: 460px !important; }
+        }
     </style>
 </head>
 <body>
     <div class="container">
-        <h1>IMACnoise - ADMIN</h1>
+        <div class="header-bar">
+            <h1>IMACnoise - ADMIN</h1>
+            <button class="kiosk-btn" onclick="toggleKiosk()" title="Teljes képernyős nézet (Kiosk)">⛶ <span style="font-size:0.85em;">Kiosk</span></button>
+        </div>
         
         <div class="tabs">
             <div class="tab active" onclick="showTab('live')">Measurement</div>
@@ -599,63 +664,70 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
         </div>
 
         <div id="live" class="content active">
-            <div class="score-display" style="display:flex; justify-content:space-between; align-items:center; background:#1e1e1e; padding:6px 10px; border-radius:8px; margin-bottom:5px; border:1px solid #333; text-align:left;">
-                <div style="flex:1; min-width:0; display:flex; flex-direction:column; justify-content:center; gap:3px;">
-                    <div style="display:flex; align-items:center; gap:6px; overflow:hidden;">
-                        <span id="active-pilot-badge" style="color:#00e676; font-weight:bold; font-size:0.92em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">#1 Pilot (K1)</span>
-                        <a href="javascript:void(0)" onclick="showTab('pilots')" style="color:#2196F3; text-decoration:none; font-size:0.75em; font-weight:bold; flex-shrink:0; background:rgba(33,150,243,0.15); padding:1px 5px; border-radius:4px;">[Vált]</a>
-                    </div>
-                    <div style="display:flex; align-items:center; gap:6px; flex-wrap:nowrap; overflow:hidden;">
-                        <span id="status-val-small" style="font-size:0.8em; color:#00e676; font-weight:bold; letter-spacing:0.3px; white-space:nowrap;">READY</span>
-                        <span id="rpm-val-display" style="font-size:0.8em; color:#2196F3; font-weight:bold; display:none; background:rgba(33, 150, 243, 0.15); border-radius:4px; padding:1px 5px; white-space:nowrap;">0 RPM</span>
-                        <span id="remote-status-badge" style="display:none; font-size:0.7em; padding:1px 4px; border-radius:6px; background:#333; color:#888; white-space:nowrap;">🎮 Nincs</span>
-                    </div>
-                </div>
-                <div style="text-align:right; margin-left:10px; flex-shrink:0; display:flex; flex-direction:column; align-items:flex-end; justify-content:center;">
-                    <div class="score-label">SCORE</div>
-                    <div id="rem-val-big" class="score-big">-</div>
-                </div>
-            </div>
-            <div id="model-diag-badge" style="display:flex; justify-content:center; gap:5px; flex-wrap:wrap; margin-bottom:4px; font-size:0.72em;">
-                <span id="badge-confidence" style="background:#1b5e20; color:#00e676; padding:2px 6px; border-radius:6px; font-weight:bold;">🎯 Conf: 100%</span>
-                <span id="badge-bpf" style="background:#1565c0; color:#90caf9; padding:2px 6px; border-radius:6px;">⚡ BPF: 0 Hz</span>
-                <span id="badge-foreign" style="display:none; background:#222; color:#888; padding:2px 6px; border-radius:6px;">✈️ Tiszta</span>
-            </div>
-            <div id="cloud-status-msg" style="text-align:center; margin-bottom:4px; font-weight:bold; font-size:0.75em; display:none;"></div>
-            <div class="card" style="padding: 6px 8px; background: #1a1a1a; margin-bottom: 6px;">
-                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
-                    <span style="font-size:0.8em; color:#aaa; font-weight:bold;" id="chart-scale-label">NOISE CURVE (RMS)</span>
-                    <div style="display:flex; gap:4px;">
-                        <button id="btn-scale-rms" onclick="setChartMode('rms')" style="background:#2196F3; color:white; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">RMS</button>
-                        <button id="btn-scale-db" onclick="setChartMode('db')" style="background:#333; color:#aaa; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">dB SPL</button>
-                    </div>
-                </div>
-                <div class="chart-container">
-                    <div class="chart-box">
-                        <canvas id="rmsChart"></canvas>
-                    </div>
-                    <div class="meter-box" title="Live Noise Level">
-                        <div id="meter-val" class="meter-val">0</div>
-                        <div class="meter-track">
-                            <div id="meter-ref-line" class="meter-ref-line" style="bottom: 75%;" title="Reference Level"></div>
-                            <div id="meter-fill" class="meter-fill"></div>
+            <div class="live-grid">
+                <div class="live-col-left">
+                    <div class="score-display" style="display:flex; justify-content:space-between; align-items:center; background:#1e1e1e; padding:6px 10px; border-radius:8px; margin-bottom:5px; border:1px solid #333; text-align:left;">
+                        <div style="flex:1; min-width:0; display:flex; flex-direction:column; justify-content:center; gap:3px;">
+                            <div style="display:flex; align-items:center; gap:6px; overflow:hidden;">
+                                <span id="active-pilot-badge" style="color:#00e676; font-weight:bold; font-size:0.92em; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">#1 Pilot (K1)</span>
+                                <a href="javascript:void(0)" onclick="showTab('pilots')" style="color:#2196F3; text-decoration:none; font-size:0.75em; font-weight:bold; flex-shrink:0; background:rgba(33,150,243,0.15); padding:1px 5px; border-radius:4px;">[Vált]</a>
+                            </div>
+                            <div style="display:flex; align-items:center; gap:6px; flex-wrap:nowrap; overflow:hidden;">
+                                <span id="status-val-small" style="font-size:0.8em; color:#00e676; font-weight:bold; letter-spacing:0.3px; white-space:nowrap;">READY</span>
+                                <span id="rpm-val-display" style="font-size:0.8em; color:#2196F3; font-weight:bold; display:none; background:rgba(33, 150, 243, 0.15); border-radius:4px; padding:1px 5px; white-space:nowrap;">0 RPM</span>
+                                <span id="remote-status-badge" style="display:none; font-size:0.7em; padding:1px 4px; border-radius:6px; background:#333; color:#888; white-space:nowrap;">🎮 Nincs</span>
+                            </div>
                         </div>
-                        <div class="meter-label" id="meter-unit-label">LEVEL</div>
+                        <div style="text-align:right; margin-left:10px; flex-shrink:0; display:flex; flex-direction:column; align-items:flex-end; justify-content:center;">
+                            <div class="score-label">SCORE</div>
+                            <div id="rem-val-big" class="score-big">-</div>
+                        </div>
+                    </div>
+                    <div id="model-diag-badge" style="display:flex; justify-content:center; gap:5px; flex-wrap:wrap; margin-bottom:4px; font-size:0.72em;">
+                        <span id="badge-confidence" style="background:#1b5e20; color:#00e676; padding:2px 6px; border-radius:6px; font-weight:bold;">🎯 Conf: 100%</span>
+                        <span id="badge-bpf" style="background:#1565c0; color:#90caf9; padding:2px 6px; border-radius:6px;">⚡ BPF: 0 Hz</span>
+                        <span id="badge-foreign" style="display:none; background:#222; color:#888; padding:2px 6px; border-radius:6px;">✈️ Tiszta</span>
+                    </div>
+                    <div id="cloud-status-msg" style="text-align:center; margin-bottom:4px; font-weight:bold; font-size:0.75em; display:none;"></div>
+
+                    <div id="controls-idle">
+                        <button class="btn" onclick="startMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">START MEASUREMENT</button>
+                    </div>
+                    <div id="controls-running" style="display:none;">
+                        <div class="btn-group">
+                            <button id="pause-btn" class="btn btn-pause" onclick="pauseMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">PAUSE</button>
+                            <button id="stop-btn" class="btn btn-stop" onclick="stopMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">STOP</button>
+                        </div>
+                    </div>
+                    <div id="controls-finished" style="display:none;">
+                        <button class="btn" onclick="ackMeasurement()" style="background:#2196F3; padding: 10px 14px; font-size: 1.0em;">BACK / NEW MEASUREMENT</button>
                     </div>
                 </div>
-            </div>
 
-            <div id="controls-idle">
-                <button class="btn" onclick="startMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">START MEASUREMENT</button>
-            </div>
-            <div id="controls-running" style="display:none;">
-                <div class="btn-group">
-                    <button id="pause-btn" class="btn btn-pause" onclick="pauseMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">PAUSE</button>
-                    <button id="stop-btn" class="btn btn-stop" onclick="stopMeasurement()" style="padding: 10px 14px; font-size: 1.0em;">STOP</button>
+                <div class="live-col-right">
+                    <div class="card" style="padding: 6px 8px; background: #1a1a1a; margin-bottom: 6px;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:4px;">
+                            <span style="font-size:0.8em; color:#aaa; font-weight:bold;" id="chart-scale-label">NOISE CURVE (RMS)</span>
+                            <div style="display:flex; gap:4px;">
+                                <button id="btn-scale-rms" onclick="setChartMode('rms')" style="background:#2196F3; color:white; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">RMS</button>
+                                <button id="btn-scale-db" onclick="setChartMode('db')" style="background:#333; color:#aaa; border:none; padding:3px 8px; border-radius:4px; font-size:0.75em; cursor:pointer; font-weight:bold;">dB SPL</button>
+                            </div>
+                        </div>
+                        <div class="chart-container">
+                            <div class="chart-box">
+                                <canvas id="rmsChart"></canvas>
+                            </div>
+                            <div class="meter-box" title="Live Noise Level">
+                                <div id="meter-val" class="meter-val">0</div>
+                                <div class="meter-track">
+                                    <div id="meter-ref-line" class="meter-ref-line" style="bottom: 75%;" title="Reference Level"></div>
+                                    <div id="meter-fill" class="meter-fill"></div>
+                                </div>
+                                <div class="meter-label" id="meter-unit-label">LEVEL</div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
-            </div>
-            <div id="controls-finished" style="display:none;">
-                <button class="btn" onclick="ackMeasurement()" style="background:#2196F3; padding: 10px 14px; font-size: 1.0em;">BACK / NEW MEASUREMENT</button>
             </div>
         </div>
 
@@ -5268,9 +5340,9 @@ void setupWebserver() {
     doc["calibration_valid"] = calibrationValid;
     doc["calibration_invalid_reason"] = calibrationInvalidReason;
     
-    AsyncResponseStream *response = request->beginResponseStream("application/json");
-    serializeJson(doc, *response);
-    request->send(response);
+    String out;
+    serializeJson(doc, out);
+    request->send(200, "application/json", out);
   });
 
   server.on("/api/config", HTTP_POST, [](AsyncWebServerRequest *request) {}, NULL, [](AsyncWebServerRequest *request, uint8_t *data, size_t len, size_t index, size_t total) {
@@ -6312,7 +6384,7 @@ void sendDataToSupabase()
   Serial.println("Mentés helyi fájlrendszerbe...");
   saveMeasurementToLocal(json);
 
-  if (WiFi.status() == WL_CONNECTED) {
+  if (uploadMode == 0 && WiFi.status() == WL_CONNECTED) {
     Serial.println("Feltöltés Supabase-be...");
     HTTPClient http;
     WiFiClientSecure client;
@@ -6346,6 +6418,11 @@ void sendDataToSupabase()
       cloudUploadStatus = "error";
     }
     http.end();
+  } else if (uploadMode != 0) {
+    Serial.println("Manualis feltoltes mod aktiv, felhos mentes kihagyva.");
+    cloudUploadStatus = "manual_mode";
+    cloudLastHttpCode = 0;
+    cloudUploadError = "";
   } else {
     Serial.println("Nincs WiFi, felhős mentés kihagyva.");
     cloudUploadStatus = "no_wifi";
@@ -7845,12 +7922,12 @@ void loop()
   }
 
   // Ha vége a mérésnek és várjuk az elismerést (waitingForAck),
-  // akkor próbáljuk meg feltölteni az adatokat a háttérben, de csak egyszer!
+  // akkor mentsük el és próbáljuk meg feltölteni az adatokat a háttérben, de csak egyszer!
   static bool uploadTriggered = false;
-  if (waitingForAck && !uploadTriggered && uploadMode == 0) {
+  if (waitingForAck && !uploadTriggered) {
     uploadTriggered = true;
     cloudUploadStatus = "pending";
-    // Indítsunk egy külön feladatot a feltöltéshez, hogy ne blokkoljuk a loop-ot (DNS, gomb, stb.)
+    // Indítsunk egy külön feladatot a mentéshez és feltöltéshez, hogy ne blokkoljuk a loop-ot (DNS, gomb, stb.)
     xTaskCreate([](void* param){
       sendDataToSupabase();
       vTaskDelete(NULL);

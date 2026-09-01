@@ -186,6 +186,12 @@ if menu == "View Measurements":
                         return parsed
                 except:
                     pass
+                try:
+                    cleaned = val.replace('[', '').replace(']', '').strip()
+                    if cleaned:
+                        return [float(x.strip()) for x in cleaned.split(',') if x.strip()]
+                except:
+                    pass
             return []
 
         curve_data = parse_curve_field(selected_row.get('curve', []))
