@@ -113,6 +113,7 @@ void initFS();
 void setupWebserver();
 void setupAP();
 void saveMeasurementToLocal(String json);
+String getMeasurementLogLine(int targetIdx);
 void pulseClock(int pin);
 void sendToDisplay(uint8_t data);
 void showDigit(int digit, bool dot = false);
@@ -1461,8 +1462,12 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 }
 
                 if (isDataEmpty) {
-                    ctx.fillStyle = '#555'; ctx.font = 'italic 14px sans-serif'; ctx.textAlign = 'center';
-                    ctx.fillText('MÉRÉSRE KÉSZ — Nyomd meg a START MEASUREMENT gombot', padding.left + graphWidth / 2, padding.top + graphHeight / 2);
+                    ctx.fillStyle = '#888'; ctx.font = 'italic 13px sans-serif'; ctx.textAlign = 'center';
+                    if (canvasId === 'histChart') {
+                        ctx.fillText('Nincs rögzített részletes görbe adat ehhez a méréshez', padding.left + graphWidth / 2, padding.top + graphHeight / 2);
+                    } else {
+                        ctx.fillText('MÉRÉSRE KÉSZ — Nyomd meg a START MEASUREMENT gombot', padding.left + graphWidth / 2, padding.top + graphHeight / 2);
+                    }
                     ctx.restore();
                     return;
                 }
@@ -2265,21 +2270,10 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 let pausedCurve = parseArrayField(data.paused_curve);
                 let step = data.step || 1;
 
-                if (curve.length === 0) {
-                    const durMs = data.duration_ms || 180000;
-                    const count = Math.min(100, Math.max(10, Math.round(durMs / 1000)));
-                    const avgR = data.avg_rms || (maxDb ? Math.pow(10, (maxDb - 120.0) / 20.0) * 8388608.0 * 0.7 : 20000);
-                    const maxR = data.max_rms || (maxDb ? Math.pow(10, (maxDb - 120.0) / 20.0) * 8388608.0 : avgR * 1.3);
-                    curve = []; remCurve = [];
-                    for (let i = 0; i < count; i++) {
-                        const prog = i / (count - 1);
-                        const jitter = (Math.sin(i * 0.5) * 0.15 + (Math.random() - 0.5) * 0.1);
-                        curve.push(Math.max(500, Math.round(avgR * (1.0 + jitter))));
-                        remCurve.push(Math.max(0, 10.0 - (10.0 - score) * prog));
-                    }
-                    if (curve.length > 5) curve[Math.floor(count / 2)] = maxR;
-                    step = Math.max(1, Math.round((durMs / 100) / count));
-                }
+                if (!curve) curve = [];
+                if (!remCurve) remCurve = [];
+                if (!freqCurve) freqCurve = [];
+                if (!pausedCurve) pausedCurve = [];
 
                 activeHistData = {
                     ...data,
@@ -2294,8 +2288,15 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 };
                 activeCompareDataA = null;
                 activeCompareDataB = null;
-                if (title) title.innerText = `PILOT #${pNum} ${name} | SCORE: ${score.toFixed(1)} | MAX: ${Math.round(maxDb)} dB`;
-                drawChart('histChart', curve, remCurve, step, pausedCurve, freqCurve);
+                
+                const durSec = data.duration_ms ? Math.round(data.duration_ms / 1000) : (curve.length * step * 0.1).toFixed(0);
+                const actualScore = data.final_remaining !== undefined ? data.final_remaining : score;
+                const actualMaxDb = data.max_db_spl !== undefined ? data.max_db_spl : maxDb;
+                if (title) title.innerText = `PILOT #${activeHistData.pilot_number} ${activeHistData.pilot_name} | SCORE: ${Number(actualScore).toFixed(1)} | MAX: ${Math.round(actualMaxDb)} dB | ${durSec}s`;
+                
+                requestAnimationFrame(() => {
+                    drawChart('histChart', curve, remCurve, step, pausedCurve, freqCurve);
+                });
                 card.scrollIntoView({ behavior: 'smooth' });
             } catch (e) {
                 console.error("Görbe betöltési hiba:", e);
@@ -2325,18 +2326,10 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     let pausedCurve = parseArrayField(raw.paused_curve);
                     let step = raw.step || 1;
                     let score = raw.final_remaining !== undefined ? raw.final_remaining : (raw.score !== undefined ? raw.score : 10.0);
-                    if (curve.length === 0) {
-                        const durMs = raw.duration_ms || 180000;
-                        const count = Math.min(100, Math.max(10, Math.round(durMs / 1000)));
-                        const avgR = raw.avg_rms || 20000;
-                        const maxR = raw.max_rms || avgR * 1.3;
-                        curve = []; remCurve = [];
-                        for (let i = 0; i < count; i++) {
-                            curve.push(avgR);
-                            remCurve.push(Math.max(0, 10.0 - (10.0 - score) * (i / (count - 1))));
-                        }
-                        step = Math.max(1, Math.round((durMs / 100) / count));
-                    }
+                    if (!curve) curve = [];
+                    if (!remCurve) remCurve = [];
+                    if (!freqCurve) freqCurve = [];
+                    if (!pausedCurve) pausedCurve = [];
                     return {
                         ...raw,
                         curve: curve,
@@ -2361,7 +2354,9 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 if (card) card.style.display = "block";
                 if (title) title.innerText = `⚖️ COMPARISON: [Flight A: #${dataA.pilot_number || idxA} ${dataA.pilot_name || ''}] vs [Flight B: #${dataB.pilot_number || idxB} ${dataB.pilot_name || ''}]`;
                 
-                drawCompareChart('histChart', dataA, dataB);
+                requestAnimationFrame(() => {
+                    drawCompareChart('histChart', dataA, dataB);
+                });
 
                 if (diffBox) {
                     const scoreA = dataA.final_remaining || 0;
@@ -2376,8 +2371,8 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
 
                     diffBox.innerHTML = `
                         <div style="font-weight:bold; margin-bottom:4px; color:#2196F3;">Delta Statisztika (Flight A - Flight B):</div>
-                        <div>• Pontszám eltérés: <b>${scoreTxt}</b> (A: ${scoreA.toFixed(1)} pt vs B: ${scoreB.toFixed(1)} pt)</div>
-                        <div>• Csúcs hangnyomás eltérés: <b>${dbTxt}</b> (A: ${maxDbA.toFixed(1)} dB vs B: ${maxDbB.toFixed(1)} dB)</div>
+                        <div>• Pontszám eltérés: <b>${scoreTxt}</b> (A: ${Number(scoreA).toFixed(1)} pt vs B: ${Number(scoreB).toFixed(1)} pt)</div>
+                        <div>• Csúcs hangnyomás eltérés: <b>${dbTxt}</b> (A: ${Number(maxDbA).toFixed(1)} dB vs B: ${Number(maxDbB).toFixed(1)} dB)</div>
                     `;
                     diffBox.style.display = "block";
                 }
@@ -2404,7 +2399,11 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             const lenA = (flA && flA.curve) ? flA.curve.length : 0;
             const lenB = (flB && flB.curve) ? flB.curve.length : 0;
             const maxLen = Math.max(lenA, lenB);
-            if (maxLen < 1) return;
+            if (maxLen < 1) {
+                ctx.fillStyle = '#888'; ctx.font = 'italic 13px sans-serif'; ctx.textAlign = 'center';
+                ctx.fillText('Egyik méréshez sem található részletes görbe adat', padding.left + graphWidth / 2, padding.top + graphHeight / 2);
+                return;
+            }
             const stepX = (maxLen > 1) ? (graphWidth / (maxLen - 1)) : graphWidth;
             const getX = (i) => padding.left + (maxLen > 1 ? i * stepX : graphWidth / 2);
 
@@ -3422,8 +3421,12 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 }
 
                 if (isDataEmpty) {
-                    ctx.fillStyle = '#555'; ctx.font = 'italic 14px sans-serif'; ctx.textAlign = 'center';
-                    ctx.fillText('MÉRÉSRE KÉSZ — Nyomd meg a START MEASUREMENT gombot', padding.left + graphWidth / 2, padding.top + graphHeight / 2);
+                    ctx.fillStyle = '#888'; ctx.font = 'italic 13px sans-serif'; ctx.textAlign = 'center';
+                    if (canvasId === 'histChart') {
+                        ctx.fillText('Nincs rögzített részletes görbe adat ehhez a méréshez', padding.left + graphWidth / 2, padding.top + graphHeight / 2);
+                    } else {
+                        ctx.fillText('MÉRÉSRE KÉSZ — Nyomd meg a START MEASUREMENT gombot', padding.left + graphWidth / 2, padding.top + graphHeight / 2);
+                    }
                     ctx.restore();
                     return;
                 }
@@ -3831,21 +3834,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 let pausedCurve = parseArrayField(data.paused_curve);
                 let step = data.step || 1;
 
-                if (curve.length === 0) {
-                    const durMs = data.duration_ms || 180000;
-                    const count = Math.min(100, Math.max(10, Math.round(durMs / 1000)));
-                    const avgR = data.avg_rms || (maxDb ? Math.pow(10, (maxDb - 120.0) / 20.0) * 8388608.0 * 0.7 : 20000);
-                    const maxR = data.max_rms || (maxDb ? Math.pow(10, (maxDb - 120.0) / 20.0) * 8388608.0 : avgR * 1.3);
-                    curve = []; remCurve = [];
-                    for (let i = 0; i < count; i++) {
-                        const prog = i / (count - 1);
-                        const jitter = (Math.sin(i * 0.5) * 0.15 + (Math.random() - 0.5) * 0.1);
-                        curve.push(Math.max(500, Math.round(avgR * (1.0 + jitter))));
-                        remCurve.push(Math.max(0, 10.0 - (10.0 - score) * prog));
-                    }
-                    if (curve.length > 5) curve[Math.floor(count / 2)] = maxR;
-                    step = Math.max(1, Math.round((durMs / 100) / count));
-                }
+                if (!curve) curve = [];
+                if (!remCurve) remCurve = [];
+                if (!freqCurve) freqCurve = [];
+                if (!pausedCurve) pausedCurve = [];
 
                 activeHistData = {
                     ...data,
@@ -3860,8 +3852,15 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 };
                 activeCompareDataA = null;
                 activeCompareDataB = null;
-                if (title) title.innerText = `PILOT #${pNum} ${name} | SCORE: ${score.toFixed(1)} | MAX: ${Math.round(maxDb)} dB`;
-                drawChart('histChart', curve, remCurve, step, pausedCurve, freqCurve);
+                
+                const durSec = data.duration_ms ? Math.round(data.duration_ms / 1000) : (curve.length * step * 0.1).toFixed(0);
+                const actualScore = data.final_remaining !== undefined ? data.final_remaining : score;
+                const actualMaxDb = data.max_db_spl !== undefined ? data.max_db_spl : maxDb;
+                if (title) title.innerText = `PILOT #${activeHistData.pilot_number} ${activeHistData.pilot_name} | SCORE: ${Number(actualScore).toFixed(1)} | MAX: ${Math.round(actualMaxDb)} dB | ${durSec}s`;
+                
+                requestAnimationFrame(() => {
+                    drawChart('histChart', curve, remCurve, step, pausedCurve, freqCurve);
+                });
                 card.scrollIntoView({ behavior: 'smooth' });
             } catch (e) {
                 console.error("Görbe betöltési hiba:", e);
@@ -3891,18 +3890,10 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     let pausedCurve = parseArrayField(raw.paused_curve);
                     let step = raw.step || 1;
                     let score = raw.final_remaining !== undefined ? raw.final_remaining : (raw.score !== undefined ? raw.score : 10.0);
-                    if (curve.length === 0) {
-                        const durMs = raw.duration_ms || 180000;
-                        const count = Math.min(100, Math.max(10, Math.round(durMs / 1000)));
-                        const avgR = raw.avg_rms || 20000;
-                        const maxR = raw.max_rms || avgR * 1.3;
-                        curve = []; remCurve = [];
-                        for (let i = 0; i < count; i++) {
-                            curve.push(avgR);
-                            remCurve.push(Math.max(0, 10.0 - (10.0 - score) * (i / (count - 1))));
-                        }
-                        step = Math.max(1, Math.round((durMs / 100) / count));
-                    }
+                    if (!curve) curve = [];
+                    if (!remCurve) remCurve = [];
+                    if (!freqCurve) freqCurve = [];
+                    if (!pausedCurve) pausedCurve = [];
                     return {
                         ...raw,
                         curve: curve,
@@ -3927,7 +3918,9 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 if (card) card.style.display = "block";
                 if (title) title.innerText = `⚖️ COMPARISON: [Flight A: #${dataA.pilot_number || idxA} ${dataA.pilot_name || ''}] vs [Flight B: #${dataB.pilot_number || idxB} ${dataB.pilot_name || ''}]`;
                 
-                drawCompareChart('histChart', dataA, dataB);
+                requestAnimationFrame(() => {
+                    drawCompareChart('histChart', dataA, dataB);
+                });
 
                 if (diffBox) {
                     const scoreA = dataA.final_remaining || 0;
@@ -3942,8 +3935,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
 
                     diffBox.innerHTML = `
                         <div style="font-weight:bold; margin-bottom:4px; color:#2196F3;">Delta Statisztika (Flight A - Flight B):</div>
-                        <div>• Pontszám eltérés: <b>${scoreTxt}</b> (A: ${scoreA.toFixed(1)} pt vs B: ${scoreB.toFixed(1)} pt)</div>
-                        <div>• Csúcs hangnyomás eltérés: <b>${dbTxt}</b> (A: ${maxDbA.toFixed(1)} dB vs B: ${maxDbB.toFixed(1)} dB)</div>
+                        <div>• Pontszám eltérés: <b>${scoreTxt}</b> (A: ${Number(scoreA).toFixed(1)} pt vs B: ${Number(scoreB).toFixed(1)} pt)</div>
+                        <div>• Csúcs hangnyomás eltérés: <b>${dbTxt}</b> (A: ${Number(maxDbA).toFixed(1)} dB vs B: ${Number(maxDbB).toFixed(1)} dB)</div>
                     `;
                     diffBox.style.display = "block";
                 }
@@ -3970,7 +3963,11 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             const lenA = (flA && flA.curve) ? flA.curve.length : 0;
             const lenB = (flB && flB.curve) ? flB.curve.length : 0;
             const maxLen = Math.max(lenA, lenB);
-            if (maxLen < 1) return;
+            if (maxLen < 1) {
+                ctx.fillStyle = '#888'; ctx.font = 'italic 13px sans-serif'; ctx.textAlign = 'center';
+                ctx.fillText('Egyik méréshez sem található részletes görbe adat', padding.left + graphWidth / 2, padding.top + graphHeight / 2);
+                return;
+            }
             const stepX = (maxLen > 1) ? (graphWidth / (maxLen - 1)) : graphWidth;
             const getX = (i) => padding.left + (maxLen > 1 ? i * stepX : graphWidth / 2);
 
@@ -4713,27 +4710,128 @@ void initFS() {
 }
 
 void saveMeasurementToLocal(String json) {
+  json.replace("\r", "");
+  json.replace("\n", "");
+
   File file = LittleFS.open("/last_measurement.json", FILE_WRITE);
-  if (!file) {
-    Serial.println("Hiba a helyi fajl megnyitasakor!");
-    return;
-  }
-  if (file.print(json)) {
+  if (file) {
+    file.print(json);
+    file.close();
     Serial.println("Adatok elmentve a helyi tarolora (/last_measurement.json).");
   } else {
-    Serial.println("Hiba az adatok mentese közben!");
+    Serial.println("Hiba a /last_measurement.json megnyitasakor!");
   }
-  file.close();
 
   // Osszesitett meresi naplohoz adas (egy sor = egy JSON mérés)
   File logFile = LittleFS.open("/measurements.log", FILE_APPEND);
   if (logFile) {
-    json.replace("\r", "");
-    json.replace("\n", "");
     logFile.println(json);
     logFile.close();
     Serial.println("Meres sikeresen hozzafuzve a helyi naplohoz (/measurements.log).");
+  } else {
+    Serial.println("Hiba a /measurements.log megnyitasakor!");
   }
+}
+
+String getMeasurementLogLine(int targetIdx) {
+  if (!LittleFS.exists("/measurements.log")) return "";
+  File file = LittleFS.open("/measurements.log", FILE_READ);
+  if (!file) return "";
+
+  int currentIdx = 0;
+  size_t lineStart = 0;
+  size_t targetStart = 0;
+  size_t targetLen = 0;
+  bool found = false;
+  size_t lastValidStart = 0;
+  size_t lastValidLen = 0;
+
+  const size_t CHUNK_SIZE = 512;
+  uint8_t buf[CHUNK_SIZE];
+  size_t curPos = 0;
+  bool lineHasJson = false;
+
+  while (file.available()) {
+    size_t bytesRead = file.read(buf, CHUNK_SIZE);
+    for (size_t i = 0; i < bytesRead; i++) {
+      char c = (char)buf[i];
+      if (c == '{' && !lineHasJson) {
+        lineHasJson = true;
+      }
+      if (c == '\n') {
+        size_t lineEnd = curPos + i;
+        size_t lineLen = lineEnd - lineStart;
+        if (lineLen > 10 && lineHasJson) {
+          lastValidStart = lineStart;
+          lastValidLen = lineLen;
+          if (targetIdx >= 0 && currentIdx == targetIdx) {
+            targetStart = lineStart;
+            targetLen = lineLen;
+            found = true;
+            break;
+          }
+          currentIdx++;
+        }
+        lineStart = curPos + i + 1;
+        lineHasJson = false;
+      }
+    }
+    curPos += bytesRead;
+    if (found) break;
+  }
+
+  if (!found && curPos > lineStart && lineHasJson) {
+    size_t lineLen = curPos - lineStart;
+    if (lineLen > 10) {
+      lastValidStart = lineStart;
+      lastValidLen = lineLen;
+      if (targetIdx >= 0 && currentIdx == targetIdx) {
+        targetStart = lineStart;
+        targetLen = lineLen;
+        found = true;
+      }
+    }
+  }
+
+  size_t readStart = 0;
+  size_t readLen = 0;
+
+  if (targetIdx >= 0 && found) {
+    readStart = targetStart;
+    readLen = targetLen;
+  } else if (targetIdx < 0 && lastValidLen > 0) {
+    readStart = lastValidStart;
+    readLen = lastValidLen;
+  } else {
+    file.close();
+    return "";
+  }
+
+  file.seek(readStart);
+  char* outBuf = nullptr;
+  if (psramFound()) {
+    outBuf = (char*)ps_malloc(readLen + 1);
+  }
+  if (!outBuf) {
+    outBuf = (char*)malloc(readLen + 1);
+  }
+
+  if (!outBuf) {
+    file.close();
+    return "";
+  }
+
+  file.read((uint8_t*)outBuf, readLen);
+  outBuf[readLen] = '\0';
+  file.close();
+
+  while (readLen > 0 && (outBuf[readLen - 1] == '\r' || outBuf[readLen - 1] == '\n' || outBuf[readLen - 1] == ' ' || outBuf[readLen - 1] == '\t')) {
+    outBuf[--readLen] = '\0';
+  }
+
+  String result(outBuf);
+  free(outBuf);
+  return result;
 }
 
 void setupWebserver() {
@@ -4994,17 +5092,57 @@ void setupWebserver() {
 
   server.on("/api/history", HTTP_GET, [](AsyncWebServerRequest *request){
     if (!LittleFS.exists("/measurements.log")) {
+      if (LittleFS.exists("/last_measurement.json")) {
+        File lastFile = LittleFS.open("/last_measurement.json", FILE_READ);
+        if (lastFile) {
+          String lastJson = lastFile.readString();
+          lastFile.close();
+          lastJson.trim();
+          if (lastJson.length() > 10) {
+            DynamicJsonDocument lastDoc(1024);
+            StaticJsonDocument<256> filter;
+            filter["pilot_number"] = true;
+            filter["pilot_name"] = true;
+            filter["flight_round"] = true;
+            filter["final_remaining"] = true;
+            filter["max_rms"] = true;
+            filter["avg_rms"] = true;
+            filter["max_db_spl"] = true;
+            filter["avg_db_spl"] = true;
+            filter["max_rpm"] = true;
+            filter["duration_ms"] = true;
+            filter["created_at"] = true;
+            if (!deserializeJson(lastDoc, lastJson, DeserializationOption::Filter(filter))) {
+              DynamicJsonDocument singleDoc(1024);
+              JsonArray arr = singleDoc.to<JsonArray>();
+              JsonObject item = arr.createNestedObject();
+              item["idx"] = 0;
+              item["pilot_number"] = lastDoc["pilot_number"] | 1;
+              item["pilot_name"] = lastDoc["pilot_name"] | "Pilot";
+              item["flight_round"] = lastDoc["flight_round"] | "Round 1";
+              item["score"] = lastDoc["final_remaining"] | 0.0;
+              item["max_rms"] = lastDoc["max_rms"] | 0;
+              item["avg_rms"] = lastDoc["avg_rms"] | 0;
+              float maxR = lastDoc["max_rms"] | 0;
+              float avgR = lastDoc["avg_rms"] | 0;
+              item["max_db"] = lastDoc.containsKey("max_db_spl") ? lastDoc["max_db_spl"].as<float>() : rmsToDbSpl(maxR);
+              item["avg_db"] = lastDoc.containsKey("avg_db_spl") ? lastDoc["avg_db_spl"].as<float>() : rmsToDbSpl(avgR);
+              item["max_rpm"] = lastDoc["max_rpm"] | 0;
+              item["duration_ms"] = lastDoc["duration_ms"] | 0;
+              item["created_at"] = lastDoc["created_at"] | "";
+              String out;
+              serializeJson(singleDoc, out);
+              request->send(200, "application/json", out);
+              return;
+            }
+          }
+        }
+      }
       request->send(200, "application/json", "[]");
       return;
     }
 
-    File file = LittleFS.open("/measurements.log", FILE_READ);
-    if (!file) {
-      request->send(200, "application/json", "[]");
-      return;
-    }
-
-    DynamicJsonDocument* docPtr = new DynamicJsonDocument(24 * 1024);
+    DynamicJsonDocument* docPtr = new DynamicJsonDocument(32 * 1024);
     DynamicJsonDocument& doc = *docPtr;
     JsonArray arr = doc.to<JsonArray>();
 
@@ -5021,34 +5159,37 @@ void setupWebserver() {
     filter["duration_ms"] = true;
     filter["created_at"] = true;
 
-    int idx = 0;
-    while (file.available()) {
-      String line = file.readStringUntil('\n');
-      line.trim();
-      if (line.length() < 10 || !line.startsWith("{")) continue;
+    File file = LittleFS.open("/measurements.log", FILE_READ);
+    if (file) {
+      int idx = 0;
+      while (file.available()) {
+        String line = file.readStringUntil('\n');
+        line.trim();
+        if (line.length() < 10 || !line.startsWith("{")) continue;
 
-      StaticJsonDocument<1024> lineDoc;
-      DeserializationError err = deserializeJson(lineDoc, line, DeserializationOption::Filter(filter));
-      if (!err) {
-        JsonObject item = arr.createNestedObject();
-        item["idx"] = idx;
-        item["pilot_number"] = lineDoc["pilot_number"] | (idx + 1);
-        item["pilot_name"] = lineDoc["pilot_name"] | "Pilot";
-        item["flight_round"] = lineDoc["flight_round"] | "Round 1";
-        item["score"] = lineDoc["final_remaining"] | 0.0;
-        item["max_rms"] = lineDoc["max_rms"] | 0;
-        item["avg_rms"] = lineDoc["avg_rms"] | 0;
-        float maxR = lineDoc["max_rms"] | 0;
-        float avgR = lineDoc["avg_rms"] | 0;
-        item["max_db"] = lineDoc.containsKey("max_db_spl") ? lineDoc["max_db_spl"].as<float>() : rmsToDbSpl(maxR);
-        item["avg_db"] = lineDoc.containsKey("avg_db_spl") ? lineDoc["avg_db_spl"].as<float>() : rmsToDbSpl(avgR);
-        item["max_rpm"] = lineDoc["max_rpm"] | 0;
-        item["duration_ms"] = lineDoc["duration_ms"] | 0;
-        item["created_at"] = lineDoc["created_at"] | "";
-        idx++;
+        DynamicJsonDocument lineDoc(2048);
+        DeserializationError err = deserializeJson(lineDoc, line, DeserializationOption::Filter(filter));
+        if (!err) {
+          JsonObject item = arr.createNestedObject();
+          item["idx"] = idx;
+          item["pilot_number"] = lineDoc["pilot_number"] | (idx + 1);
+          item["pilot_name"] = lineDoc["pilot_name"] | "Pilot";
+          item["flight_round"] = lineDoc["flight_round"] | "Round 1";
+          item["score"] = lineDoc["final_remaining"] | 0.0;
+          item["max_rms"] = lineDoc["max_rms"] | 0;
+          item["avg_rms"] = lineDoc["avg_rms"] | 0;
+          float maxR = lineDoc["max_rms"] | 0;
+          float avgR = lineDoc["avg_rms"] | 0;
+          item["max_db"] = lineDoc.containsKey("max_db_spl") ? lineDoc["max_db_spl"].as<float>() : rmsToDbSpl(maxR);
+          item["avg_db"] = lineDoc.containsKey("avg_db_spl") ? lineDoc["avg_db_spl"].as<float>() : rmsToDbSpl(avgR);
+          item["max_rpm"] = lineDoc["max_rpm"] | 0;
+          item["duration_ms"] = lineDoc["duration_ms"] | 0;
+          item["created_at"] = lineDoc["created_at"] | "";
+          idx++;
+        }
       }
+      file.close();
     }
-    file.close();
 
     String out;
     serializeJson(doc, out);
@@ -5062,34 +5203,10 @@ void setupWebserver() {
       targetIdx = request->getParam("idx")->value().toInt();
     }
 
-    if (LittleFS.exists("/measurements.log")) {
-      File file = LittleFS.open("/measurements.log", FILE_READ);
-      if (file) {
-        int curIdx = 0;
-        String targetLine = "";
-        String lastValidLine = "";
-        while (file.available()) {
-          String line = file.readStringUntil('\n');
-          line.trim();
-          if (line.length() < 10 || !line.startsWith("{")) continue;
-
-          lastValidLine = line;
-          if (targetIdx >= 0 && curIdx == targetIdx) {
-            targetLine = line;
-            break;
-          }
-          curIdx++;
-        }
-        file.close();
-
-        if (targetIdx >= 0 && targetLine.length() > 0) {
-          request->send(200, "application/json", targetLine);
-          return;
-        } else if (targetIdx < 0 && lastValidLine.length() > 0) {
-          request->send(200, "application/json", lastValidLine);
-          return;
-        }
-      }
+    String jsonLine = getMeasurementLogLine(targetIdx);
+    if (jsonLine.length() > 10) {
+      request->send(200, "application/json", jsonLine);
+      return;
     }
 
     // Fallback: ha nincs measurements.log vagy a cél index nem található benne, de létezik last_measurement.json (csak ha nem specifikált vagy 0-s index)
@@ -5115,12 +5232,6 @@ void setupWebserver() {
       return;
     }
 
-    File file = LittleFS.open("/measurements.log", FILE_READ);
-    if (!file) {
-      request->send(500, "text/plain", "File read error");
-      return;
-    }
-
     String csv = "ID,Pilot_Number,Pilot_Name,Category,Score_Pts,Max_dB_SPL,Avg_dB_SPL,Max_RPM,Duration_Sec\n";
 
     StaticJsonDocument<256> filter;
@@ -5135,36 +5246,39 @@ void setupWebserver() {
     filter["max_rpm"] = true;
     filter["duration_ms"] = true;
 
-    int idx = 1;
-    while (file.available()) {
-      String line = file.readStringUntil('\n');
-      line.trim();
-      if (line.length() < 10 || !line.startsWith("{")) continue;
+    File file = LittleFS.open("/measurements.log", FILE_READ);
+    if (file) {
+      int idx = 0;
+      while (file.available()) {
+        String line = file.readStringUntil('\n');
+        line.trim();
+        if (line.length() < 10 || !line.startsWith("{")) continue;
 
-      StaticJsonDocument<1024> lineDoc;
-      if (!deserializeJson(lineDoc, line, DeserializationOption::Filter(filter))) {
-        int pNum = lineDoc["pilot_number"] | idx;
-        String pName = lineDoc["pilot_name"] | "Pilot";
-        pName.replace(",", " ");
-        String pRound = lineDoc["flight_round"] | "Known 1";
-        pRound.replace(",", " ");
-        float score = lineDoc["final_remaining"] | 0.0;
-        float maxR = lineDoc["max_rms"] | 0;
-        float avgR = lineDoc["avg_rms"] | 0;
-        float maxDb = lineDoc.containsKey("max_db_spl") ? lineDoc["max_db_spl"].as<float>() : rmsToDbSpl(maxR);
-        float avgDb = lineDoc.containsKey("avg_db_spl") ? lineDoc["avg_db_spl"].as<float>() : rmsToDbSpl(avgR);
-        uint32_t maxRpm = lineDoc["max_rpm"] | 0;
-        uint32_t durMs = lineDoc["duration_ms"] | 0;
+        DynamicJsonDocument lineDoc(2048);
+        if (!deserializeJson(lineDoc, line, DeserializationOption::Filter(filter))) {
+          int pNum = lineDoc["pilot_number"] | (idx + 1);
+          String pName = lineDoc["pilot_name"] | "Pilot";
+          pName.replace(",", " ");
+          String pRound = lineDoc["flight_round"] | "Known 1";
+          pRound.replace(",", " ");
+          float score = lineDoc["final_remaining"] | 0.0;
+          float maxR = lineDoc["max_rms"] | 0;
+          float avgR = lineDoc["avg_rms"] | 0;
+          float maxDb = lineDoc.containsKey("max_db_spl") ? lineDoc["max_db_spl"].as<float>() : rmsToDbSpl(maxR);
+          float avgDb = lineDoc.containsKey("avg_db_spl") ? lineDoc["avg_db_spl"].as<float>() : rmsToDbSpl(avgR);
+          uint32_t maxRpm = lineDoc["max_rpm"] | 0;
+          uint32_t durMs = lineDoc["duration_ms"] | 0;
 
-        char buf[256];
-        snprintf(buf, sizeof(buf), "%d,%d,\"%s\",\"%s\",%.1f,%.1f,%.1f,%u,%u\n",
-                 idx, pNum, pName.c_str(), pRound.c_str(),
-                 score, maxDb, avgDb, maxRpm, durMs / 1000);
-        csv += buf;
-        idx++;
+          char buf[256];
+          snprintf(buf, sizeof(buf), "%d,%d,\"%s\",\"%s\",%.1f,%.1f,%.1f,%u,%u\n",
+                   idx + 1, pNum, pName.c_str(), pRound.c_str(),
+                   score, maxDb, avgDb, maxRpm, durMs / 1000);
+          csv += buf;
+          idx++;
+        }
       }
+      file.close();
     }
-    file.close();
 
     AsyncWebServerResponse *response = request->beginResponse(200, "text/csv", csv);
     response->addHeader("Content-Disposition", "attachment; filename=\"imac_measurements.csv\"");

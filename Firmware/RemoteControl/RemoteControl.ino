@@ -1,13 +1,14 @@
 // =====================================================================
 // IMACnoise - Remote Control (ESP32-C3 SuperMini)
 //
-// Energiatakarekos verzio (12+ oras akku uzemido):
-// - 80 MHz CPU orajel (160 MHz helyett)
-// - Dinamikus WiFi Modem Sleep
-// - FreeRTOS Idle taszk engedelyezese (loop delay)
-// - Intelligens Seek Backoff (kikapcsolt meroegyseg eseten sem meriti le az akkut)
-// - Automatikus mely alvas (Auto Deep Sleep) inaktivitas eseten
-// - Gombnyomasra azonnali ebredes es parancskuldes (keses nelkul)
+// Optimalizalt, megbizhato es energiatakarekos verzio:
+// - 80 MHz CPU orajel (160 MHz helyett) -> Jelentos aramcsokkentes
+// - Folyamatos 100% aktiv radio (WIFI_PS_NONE) az aktiv idoszakban -> 0 ms keses
+// - Azonnali lefutó-él (falling edge) gombvezerles (0 ms reakcioido)
+// - Automatikus inaktivitasi mely alvas (15 perc tetlenseg, kikapcsolt meronel 3 perc)
+// - Gombnyomasra azonnali ebredes es parancskuldes
+// - Kezi elaltatas: START + STOP gombok 3 mp-es nyomvatartasaval
+// - Kezi csatornakereses: PAUSE + STOP gombok 3 mp-es nyomvatartasaval
 // =====================================================================
 
 #include <WiFi.h>
@@ -21,14 +22,14 @@
 Preferences prefs;
 
 // ---------------------------------------------------------------------
-// PIN kiosztas
+// PIN KIOSZTAS (ESP32-C3 SuperMini RTC IO labak)
 // ---------------------------------------------------------------------
-// FIGYELEM (ESP32-C3): a deep sleep GPIO ebresztes CSAK a GPIO0..GPIO5
-// (RTC IO) labakon mukodik, tovabba a GPIO21 az UART0 TX, a GPIO9 pedig
-// BOOT strapping pin. Ezert a javasolt kiosztas 3/4/5.
-#define PIN_START 3   // Nyomogomb: Start
-#define PIN_PAUSE 4   // Nyomogomb: Szunet
-#define PIN_STOP  5   // Nyomogomb: Stop
+// FIGYELEM (ESP32-C3): A Deep Sleep GPIO ebresztes a GPIO0..GPIO5 labakon
+// mukodik megbizhatoan, es ezek nem utköznek a soros porttal (UART TX/RX).
+// ---------------------------------------------------------------------
+#define PIN_START 3   // Nyomogomb: Start (GPIO 3 / D3)
+#define PIN_PAUSE 4   // Nyomogomb: Szunet (GPIO 4 / D4)
+#define PIN_STOP  5   // Nyomogomb: Stop  (GPIO 5 / D5)
 
 // ---------------------------------------------------------------------
 // ESP-NOW cel es csatorna
@@ -45,20 +46,20 @@ uint8_t lockedChannel  = 1;   // Az utolso csatorna, ahol valaszt kaptunk
 volatile bool ackFlag = false;             // A callback ezt allitja 'h' vetelekor
 volatile unsigned long lastAckMs = 0;      // Utolso 'h' nyugta ideje
 unsigned long lastHeartbeatMs = 0;
-const unsigned long HEARTBEAT_INTERVAL_MS = 3500;  // Eletjel 3.5 mp-enkent
-const unsigned long LINK_TIMEOUT_MS = 9000;        // 9 mp valasz nelkul -> kereses
+const unsigned long HEARTBEAT_INTERVAL_MS = 3000;  // Eletjel 3 mp-enkent
+const unsigned long LINK_TIMEOUT_MS = 8000;        // 8 mp valasz nelkul -> kereses
 
-bool linkWasOk = false;   // Elozo ciklus link allapota (naplozashoz)
-
-// ---------------------------------------------------------------------
-// Automatikus alvas (Auto Deep Sleep) idozitesek
-// ---------------------------------------------------------------------
-unsigned long lastActivityMs = 0;                  // Utolso gombnyomas / aktivitas ideje
-const unsigned long AUTO_SLEEP_IDLE_MS = 15 * 60 * 1000UL;  // 15 perc tetlenseg kapcsolat mellett -> alvas
-const unsigned long AUTO_SLEEP_NO_LINK_MS = 2 * 60 * 1000UL; // 2 perc sikertelen kereses utan -> alvas
+bool linkWasOk = false;
 
 // ---------------------------------------------------------------------
-// Csatornakereses (SEEK) energiatakarekos backoff-fal
+// Automatikus alvas (Inactivity Deep Sleep) idozitesek
+// ---------------------------------------------------------------------
+unsigned long lastActivityMs = 0;
+const unsigned long AUTO_SLEEP_IDLE_MS = 15 * 60 * 1000UL;   // 15 perc tetlenseg kapcsolat mellett -> alvas
+const unsigned long AUTO_SLEEP_NO_LINK_MS = 3 * 60 * 1000UL; // 3 perc sikertelen kereses utan -> alvas
+
+// ---------------------------------------------------------------------
+// Csatornakereses (SEEK)
 // ---------------------------------------------------------------------
 bool seekActive = false;
 bool seekInBackoff = false;
@@ -72,45 +73,35 @@ int seekPacketsOnChannel = 0;
 const unsigned long SEEK_CHANNEL_DWELL_MS = 100;   // 100 ms csatornankent
 const unsigned long SEEK_PACKET_INTERVAL_MS = 30;  // 30 ms csomagkozonkent
 const int SEEK_PACKETS_PER_CHANNEL = 2;
-const int SEEK_SWEEPS_BEFORE_BACKOFF = 2;          // 2 teljes pasztazas utan pihenes
-const unsigned long SEEK_BACKOFF_MS = 5000;        // 5 mp energiatakarekos pihenes
+const int SEEK_SWEEPS_BEFORE_BACKOFF = 3;          // 3 teljes pasztazas utan rovid pihenes
+const unsigned long SEEK_BACKOFF_MS = 3000;        // 3 mp energiatakarekos pihenes ha a mero ki van kapcsolva
 
 // ---------------------------------------------------------------------
-// Parancs sorbaallitas: ha kereses kozben nyomnak gombot, a parancs nem
-// veszik el, hanem a csatorna lezarasa utan ujra kimegy - UGYANAZZAL a
-// seq-el, igy ha az elso proba mar atment, a merőegyseg duplikatumkent
-// eldobja. (Ezert kell a mero oldalan >= 3 mp-es dedup ablak.)
+// Parancs kezeles
 // ---------------------------------------------------------------------
 char pendingCmd = 0;
 uint8_t pendingSeq = 0;
 unsigned long pendingCmdMs = 0;
-const unsigned long PENDING_CMD_VALID_MS = 3000;
+const unsigned long PENDING_CMD_VALID_MS = 5000;   // 5 mp-ig ervenyes a varolistas parancs
 
-// Parancs ismetles broadcast eseten
 const int CMD_REPEAT_COUNT = 3;
-const unsigned long CMD_REPEAT_GAP_MS = 30;
+const unsigned long CMD_REPEAT_GAP_MS = 15;
 uint8_t cmdSeq = 0;
 
 // ---------------------------------------------------------------------
-// Gombkezeles (nem blokkolo debounce)
+// Gombkezeles valtozok
 // ---------------------------------------------------------------------
-struct Button {
-  uint8_t pin;
-  bool stableState;        // Utolso stabil allapot (HIGH = elengedve)
-  bool lastRawState;
-  unsigned long lastChangeMs;
-  bool pressedEdge;        // Ebben a ciklusban tortent-e lenyomas
-};
+bool lastStartState = HIGH;
+bool lastPauseState = HIGH;
+bool lastStopState  = HIGH;
 
-Button btnStart = { PIN_START, HIGH, HIGH, 0, false };
-Button btnPause = { PIN_PAUSE, HIGH, HIGH, 0, false };
-Button btnStop  = { PIN_STOP,  HIGH, HIGH, 0, false };
+unsigned long lastStartCmdMs = 0;
+unsigned long lastPauseCmdMs = 0;
+unsigned long lastStopCmdMs  = 0;
+const unsigned long BUTTON_COOLDOWN_MS = 200; // Prellvedelem ujabb gombnyomas elott
 
-const unsigned long DEBOUNCE_MS = 40;
-
-// Hosszu gombnyomas idozitok
-unsigned long sleepButtonsPressTime = 0;  // START + STOP -> alvas
-unsigned long seekButtonsPressTime  = 0;  // PAUSE + STOP -> kenyszeritett kereses
+unsigned long sleepButtonsPressTime = 0; // START + STOP -> alvas
+unsigned long seekButtonsPressTime  = 0; // PAUSE + STOP -> kenyszeritett kereses
 const unsigned long HOLD_TIME_SLEEP = 3000;
 const unsigned long HOLD_TIME_SEEK  = 3000;
 bool seekTriggeredByButtons = false;
@@ -142,8 +133,6 @@ bool setRadioChannel(uint8_t ch) {
   return true;
 }
 
-// A broadcast peer csatornaja 0 = "mindig az aktualis radio csatorna",
-// igy csatornavaltas utan nem kell ujra regisztralni.
 bool ensureBroadcastPeer() {
   if (esp_now_is_peer_exist(broadcastAddress)) return true;
 
@@ -154,15 +143,13 @@ bool ensureBroadcastPeer() {
 
   esp_err_t err = esp_now_add_peer(&peerInfo);
   if (err == ESP_OK) {
-    Serial.println("[ESP-NOW] Broadcast peer hozzaadva.");
+    Serial.println("[ESP-NOW] Broadcast peer kesz.");
     return true;
   }
-  Serial.printf("[ESP-NOW] Broadcast peer hozzaadas HIBA: 0x%X\n", err);
+  Serial.printf("[ESP-NOW] Broadcast peer HIBA: 0x%X\n", err);
   return false;
 }
 
-// Egyszeri csomagkuldes. A seq-et a hivo adja meg, hogy az ismetlesek
-// ugyanazt a sorszamot hasznaljak.
 esp_err_t sendPacket(char cmd, uint8_t seq) {
   uint8_t payload[2] = { (uint8_t)cmd, seq };
   esp_err_t result = esp_now_send(broadcastAddress, payload, sizeof(payload));
@@ -172,8 +159,6 @@ esp_err_t sendPacket(char cmd, uint8_t seq) {
   return result;
 }
 
-// Parancs kikuldese CMD_REPEAT_COUNT-szor, adott sorszammal.
-// Csak a loop()-bol hivhato (blokkolo delay-t tartalmaz)!
 void sendCommandWithSeq(char cmd, uint8_t seq) {
   Serial.printf("[CMD] %c kikuldese (seq=%u, Ch: %d, %dx)\n", cmd, seq, currentChannel, CMD_REPEAT_COUNT);
   for (int i = 0; i < CMD_REPEAT_COUNT; i++) {
@@ -184,24 +169,21 @@ void sendCommandWithSeq(char cmd, uint8_t seq) {
 
 uint8_t nextSeq() {
   cmdSeq++;
-  if (cmdSeq == 0) cmdSeq = 1;   // A 0-t az eletjel hasznalja, azt kerüljük
+  if (cmdSeq == 0) cmdSeq = 1;
   return cmdSeq;
 }
 
-// Gombnyomas feldolgozasa. Ha nincs link, a parancs varolistara is kerul,
-// hogy a csatorna lezarasa utan ujra kimenjen - ugyanazzal a seq-el.
 void dispatchCommand(char cmd) {
   resetActivityTimer();
   uint8_t seq = nextSeq();
-  bool linkOk = (lastAckMs > 0) && (millis() - lastAckMs < LINK_TIMEOUT_MS);
-
   sendCommandWithSeq(cmd, seq);
 
+  bool linkOk = (lastAckMs > 0) && (millis() - lastAckMs < LINK_TIMEOUT_MS);
   if (!linkOk) {
     pendingCmd = cmd;
     pendingSeq = seq;
     pendingCmdMs = millis();
-    Serial.printf("[CMD] %c varolistara kerult (nincs link, kereses folyamatban)\n", cmd);
+    Serial.printf("[CMD] %c varolistara kerult (nincs megerositett link)\n", cmd);
   }
 }
 
@@ -218,7 +200,7 @@ void flushPendingCommand() {
     return;
   }
 
-  Serial.printf("[CMD] Varolistas parancs ujrakuldese a lezart csatornan: %c\n", cmd);
+  Serial.printf("[CMD] Varolistas parancs kikuldese a lezart csatornan: %c\n", cmd);
   sendCommandWithSeq(cmd, seq);
 }
 
@@ -236,28 +218,23 @@ void startSeek(const char *reason) {
   seekChannelStartMs = millis();
   lastSeekPacketMs = 0;
   seekPacketsOnChannel = 0;
-  // Kereses alatt a vevo 100%-ban aktiv a gyors valasz vetelehez
-  esp_wifi_set_ps(WIFI_PS_NONE);
   setRadioChannel(seekChannel);
 }
 
 void handleSeek() {
   if (!seekActive) return;
 
-  // Ha a pasztazasok kozotti energiatakarekos pihenesben vagyunk
   if (seekInBackoff) {
     if (millis() - seekBackoffStartMs < SEEK_BACKOFF_MS) {
       return;
     }
     seekInBackoff = false;
-    esp_wifi_set_ps(WIFI_PS_NONE);
     Serial.println("[LINK] SEEK ujrainditasa pihenes utan...");
     seekChannelStartMs = millis();
     seekPacketsOnChannel = 0;
     setRadioChannel(seekChannel);
   }
 
-  // Csomagkuldes az aktualis csatornan
   if (seekPacketsOnChannel < SEEK_PACKETS_PER_CHANNEL) {
     if (seekPacketsOnChannel == 0 || millis() - lastSeekPacketMs >= SEEK_PACKET_INTERVAL_MS) {
       sendPacket('H', 0);
@@ -266,7 +243,6 @@ void handleSeek() {
     }
   }
 
-  // Csatorna lepetes
   if (millis() - seekChannelStartMs >= SEEK_CHANNEL_DWELL_MS) {
     seekChannel++;
     if (seekChannel > MAX_CHANNEL) {
@@ -277,7 +253,6 @@ void handleSeek() {
         seekInBackoff = true;
         seekBackoffStartMs = millis();
         seekSweepCount = 0;
-        esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
         Serial.printf("[LINK] SEEK pihenes (%lu mp) az akkukimelesert...\n", SEEK_BACKOFF_MS / 1000);
         return;
       }
@@ -288,7 +263,6 @@ void handleSeek() {
   }
 }
 
-// 'h' nyugta feldolgozasa - a loop()-bol hivva (NVS iras es kuldes van benne)
 void processAck() {
   bool wasSeeking = seekActive;
   seekActive = false;
@@ -298,21 +272,17 @@ void processAck() {
 
   if (wasSeeking || currentChannel != lockedChannel) {
     lockedChannel = currentChannel;
-    // Csak a csatornaszamot mentjuk (nincs MAC, nincs parositas).
     if (prefs.getUChar("chan", 0) != lockedChannel) {
       prefs.putUChar("chan", lockedChannel);
     }
-    Serial.printf("\n[LINK] LOCKED Ch: %d  (merőegyseg megtalalva)\n", lockedChannel);
+    Serial.printf("\n[LINK] LOCKED Ch: %d  (meroegyseg megtalalva)\n", lockedChannel);
   }
-
-  // Sikeres csatornazaras utan engedelyezzuk a modem sleep-et a fogyasztas csokkentesere
-  esp_wifi_set_ps(WIFI_PS_MIN_MODEM);
 
   flushPendingCommand();
 }
 
 // =====================================================================
-// ESP-NOW callback - CSAK flag allitas, semmi blokkolo muvelet!
+// ESP-NOW callback
 // =====================================================================
 
 #if defined(ESP_IDF_VERSION) && (ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0))
@@ -323,7 +293,6 @@ void OnDataRecv(const uint8_t *mac_addr, const uint8_t *data, int len) {
   if (len < 1) return;
 #endif
 
-  // Eletjel nyugta a merőegysegtol
   if ((char)data[0] == 'h') {
     lastAckMs = millis();
     ackFlag = true;
@@ -331,13 +300,13 @@ void OnDataRecv(const uint8_t *mac_addr, const uint8_t *data, int len) {
 }
 
 // =====================================================================
-// Deep sleep
+// Energiatakarekos Alvas (Deep Sleep)
 // =====================================================================
 
 void goToSleep() {
   Serial.println("\n>>> MELY ALVAS (DEEP SLEEP) INDUL <<<");
 
-  sendCommandWithSeq('O', nextSeq());   // Offline jelzese a merőegysegnek
+  sendCommandWithSeq('O', nextSeq());   // Offline jelzese a meroegysegnek
   delay(30);
   Serial.flush();
 
@@ -345,37 +314,21 @@ void goToSleep() {
   esp_wifi_stop();
 
   uint64_t mask = (1ULL << PIN_START) | (1ULL << PIN_PAUSE) | (1ULL << PIN_STOP);
-  esp_err_t wakeErr;
 
-#if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32C6) || \
-    defined(CONFIG_IDF_TARGET_ESP32C2) || defined(CONFIG_IDF_TARGET_ESP32H2)
-  // C3/C6/C2/H2: az ebresztes csak RTC IO-n (C3-on GPIO0..GPIO5) mukodik.
-  // A pull-up-ot alvas alatt is tartani kell, kulonben a pin lebeg.
+#if defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32C6)
   gpio_pullup_en((gpio_num_t)PIN_START);
   gpio_pullup_en((gpio_num_t)PIN_PAUSE);
   gpio_pullup_en((gpio_num_t)PIN_STOP);
-  wakeErr = esp_deep_sleep_enable_gpio_wakeup(mask, ESP_GPIO_WAKEUP_GPIO_LOW);
+  esp_deep_sleep_enable_gpio_wakeup(mask, ESP_GPIO_WAKEUP_GPIO_LOW);
 #else
-  // Klasszikus ESP32 / S2 / S3: ext1 wakeup
-  wakeErr = esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_LOW);
+  esp_sleep_enable_ext1_wakeup(mask, ESP_EXT1_WAKEUP_ANY_LOW);
 #endif
 
-  // Ha az ebresztes nem konfiguralhato (pl. nem RTC pin), NEM alszunk el,
-  // kulonben a taviranyito csak aramtalanitassal hozhato vissza.
-  if (wakeErr != ESP_OK) {
-    Serial.printf("[SLEEP] GPIO wakeup nem tamogatott ezen a pinen (0x%X) - alvas kihagyva.\n", wakeErr);
-    Serial.println("[SLEEP] ESP32-C3-on a gomboknak GPIO0..GPIO5 kozott kell lenniuk.");
-    esp_wifi_start();
-    esp_now_init();
-    return;
-  }
-
-  Serial.println("[SLEEP] Ebresztes konfiguralva, elalvas...");
+  Serial.println("[SLEEP] RTC Deep Sleep indul (ebredes barmelyik gombnyomasra)...");
   delay(20);
   esp_deep_sleep_start();
 }
 
-// Automatikus alvas ellenorzese tetlenseg eseten
 void checkAutoSleep(bool linkOk) {
   unsigned long now = millis();
   unsigned long timeout = linkOk ? AUTO_SLEEP_IDLE_MS : AUTO_SLEEP_NO_LINK_MS;
@@ -387,86 +340,84 @@ void checkAutoSleep(bool linkOk) {
 }
 
 // =====================================================================
-// Gombkezeles
+// Gombkezeles (Azonnali elerzekeles, 0 ms reakcioido)
 // =====================================================================
 
-// Nem blokkolo debounce. Frissiti a stabil allapotot, es beallitja a
-// pressedEdge-et, ha ebben a ciklusban tortent lenyomas.
-void updateButton(Button &b) {
-  b.pressedEdge = false;
-  bool raw = digitalRead(b.pin);
-
-  if (raw != b.lastRawState) {
-    b.lastRawState = raw;
-    b.lastChangeMs = millis();
-    return;
-  }
-
-  if (millis() - b.lastChangeMs < DEBOUNCE_MS) return;
-
-  if (raw != b.stableState) {
-    b.stableState = raw;
-    if (raw == LOW) b.pressedEdge = true;   // Lenyomas ele
-  }
-}
-
 void handleButtons() {
-  updateButton(btnStart);
-  updateButton(btnPause);
-  updateButton(btnStop);
+  bool curStart = digitalRead(PIN_START);
+  bool curPause = digitalRead(PIN_PAUSE);
+  bool curStop  = digitalRead(PIN_STOP);
 
-  bool sDown = (btnStart.stableState == LOW);
-  bool pDown = (btnPause.stableState == LOW);
-  bool eDown = (btnStop.stableState  == LOW);
+  unsigned long now = millis();
 
-  if (sDown || pDown || eDown) {
+  // Barmely gomb aktiv -> inaktivitas idozito visszaallitasa
+  if (curStart == LOW || curPause == LOW || curStop == LOW) {
     resetActivityTimer();
   }
 
-  // --- START + STOP 3 mp -> mely alvas ---
-  if (sDown && eDown && !pDown) {
+  // --- Kombinacio 1: START + STOP 3 mp nyomvatartas -> Alvasba kuldes ---
+  if (curStart == LOW && curStop == LOW && curPause == HIGH) {
     if (sleepButtonsPressTime == 0) {
-      sleepButtonsPressTime = millis();
-    } else if (millis() - sleepButtonsPressTime >= HOLD_TIME_SLEEP) {
+      sleepButtonsPressTime = now;
+    } else if (now - sleepButtonsPressTime >= HOLD_TIME_SLEEP) {
       sleepButtonsPressTime = 0;
       goToSleep();
+      return;
     }
     seekButtonsPressTime = 0;
-    return;   // Kombinacio alatt nincs egyedi parancs
+    lastStartState = curStart;
+    lastStopState = curStop;
+    return;
   }
   sleepButtonsPressTime = 0;
 
-  // --- PAUSE + STOP 3 mp -> kenyszeritett csatornakereses ---
-  if (pDown && eDown && !sDown) {
+  // --- Kombinacio 2: PAUSE + STOP 3 mp nyomvatartas -> Kenyszeritett kereses ---
+  if (curPause == LOW && curStop == LOW && curStart == HIGH) {
     if (seekButtonsPressTime == 0) {
-      seekButtonsPressTime = millis();
+      seekButtonsPressTime = now;
       seekTriggeredByButtons = false;
-    } else if (!seekTriggeredByButtons && millis() - seekButtonsPressTime >= HOLD_TIME_SEEK) {
+    } else if (!seekTriggeredByButtons && now - seekButtonsPressTime >= HOLD_TIME_SEEK) {
       seekTriggeredByButtons = true;
       lastAckMs = 0;
       linkWasOk = false;
       startSeek("kezi kereses: PAUSE+STOP");
     }
+    lastPauseState = curPause;
+    lastStopState = curStop;
     return;
   }
   seekButtonsPressTime = 0;
   seekTriggeredByButtons = false;
 
-  // --- Egyedi gombok (csak ha a tobbi el van engedve) ---
-  if (btnStart.pressedEdge && !pDown && !eDown) {
-    Serial.println("[GOMB] START");
-    dispatchCommand('S');
+  // --- START gomb lenyomas (Lehuzo el azonnali feldolgozasa) ---
+  if (curStart == LOW && lastStartState == HIGH && curPause == HIGH && curStop == HIGH) {
+    if (now - lastStartCmdMs > BUTTON_COOLDOWN_MS) {
+      lastStartCmdMs = now;
+      Serial.println("[GOMB] START");
+      dispatchCommand('S');
+    }
   }
+  lastStartState = curStart;
 
-  if (btnStop.pressedEdge && !sDown && !pDown) {
-    Serial.println("[GOMB] STOP");
-    dispatchCommand('E');
+  // --- STOP gomb lenyomas (Lehuzo el azonnali feldolgozasa) ---
+  if (curStop == LOW && lastStopState == HIGH && curStart == HIGH && curPause == HIGH) {
+    if (now - lastStopCmdMs > BUTTON_COOLDOWN_MS) {
+      lastStopCmdMs = now;
+      Serial.println("[GOMB] STOP");
+      dispatchCommand('E');
+    }
   }
+  lastStopState = curStop;
 
-  if (btnPause.pressedEdge && !sDown && !eDown) {
-    Serial.println("[GOMB] SZUNET");
-    dispatchCommand('P');
+  // --- PAUSE gomb lenyomas (Lehuzo el azonnali feldolgozasa) ---
+  if (curPause == LOW && lastPauseState == HIGH && curStart == HIGH && curStop == HIGH) {
+    if (now - lastPauseCmdMs > BUTTON_COOLDOWN_MS) {
+      lastPauseCmdMs = now;
+      Serial.println("[GOMB] SZUNET");
+      dispatchCommand('P');
+    }
   }
+  lastPauseState = curPause;
 }
 
 // =====================================================================
@@ -484,13 +435,9 @@ void setup() {
   pinMode(PIN_PAUSE, INPUT_PULLUP);
   pinMode(PIN_STOP,  INPUT_PULLUP);
 
-  // Gomb allapotok kezdeti inicializalasa
-  btnStart.stableState = digitalRead(PIN_START);
-  btnStart.lastRawState = btnStart.stableState;
-  btnPause.stableState = digitalRead(PIN_PAUSE);
-  btnPause.lastRawState = btnPause.stableState;
-  btnStop.stableState  = digitalRead(PIN_STOP);
-  btnStop.lastRawState = btnStop.stableState;
+  lastStartState = digitalRead(PIN_START);
+  lastPauseState = digitalRead(PIN_PAUSE);
+  lastStopState  = digitalRead(PIN_STOP);
 
   esp_sleep_wakeup_cause_t wakeup_reason = esp_sleep_get_wakeup_cause();
   bool wokeFromSleep = (wakeup_reason == ESP_SLEEP_WAKEUP_GPIO ||
@@ -499,29 +446,32 @@ void setup() {
 
   char wakeCmd = 0;
   if (wokeFromSleep) {
-    // Megallapitjuk, melyik gombbal ebresztettek fel a taviranyitot
-    if (btnStart.stableState == LOW) wakeCmd = 'S';
-    else if (btnStop.stableState == LOW) wakeCmd = 'E';
-    else if (btnPause.stableState == LOW) wakeCmd = 'P';
+    if (lastStartState == LOW) wakeCmd = 'S';
+    else if (lastStopState == LOW) wakeCmd = 'E';
+    else if (lastPauseState == LOW) wakeCmd = 'P';
   }
 
   Serial.println();
   Serial.println("==========================================");
-  Serial.println("  IMACnoise Remote Control (Low Power)");
+  Serial.println("  IMACnoise Remote Control (Gyors & Low Power)");
   Serial.printf("  Pinek: START=%d PAUSE=%d STOP=%d\n", PIN_START, PIN_PAUSE, PIN_STOP);
   Serial.printf("  CPU: %u MHz\n", getCpuFrequencyMhz());
   Serial.println("==========================================");
 
-  // Mentett csatorna betoltese (csak a csatornaszam, MAC nincs)
+  // Mentett csatorna betoltese
   prefs.begin("rc_cfg", false);
   uint8_t savedCh = prefs.getUChar("chan", 1);
   if (savedCh < 1 || savedCh > MAX_CHANNEL) savedCh = 1;
   lockedChannel = savedCh;
   Serial.printf("Mentett csatorna: %d\n", lockedChannel);
 
-  // WiFi indítasa Station modban az ESP-NOW-hoz
+  // WiFi inditasa Station modban az ESP-NOW-hoz
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
+
+  // Radio vetel azonnali es megbizhato mukodesehez a Modem Sleep kikapcsolva marad
+  WiFi.setSleep(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);
 
   setRadioChannel(lockedChannel);
 
@@ -537,7 +487,7 @@ void setup() {
 
   resetActivityTimer();
 
-  // Ha gombnyomasra ebredtunk fel, azonnal kikuldjuk a hozza tartozo parancsot!
+  // Ha gombnyomasra ebredtunk fel, azonnal kikuldjuk a parancsot!
   if (wakeCmd != 0) {
     Serial.printf("[WAKE] Ebredesi parancs azonnal kikuldve: %c\n", wakeCmd);
     dispatchCommand(wakeCmd);
@@ -551,21 +501,24 @@ void setup() {
 }
 
 void loop() {
-  // 1. Beerkezett nyugta feldolgozasa (a callback csak flaget allit)
+  // 1. Gombok azonnali lekezelese (0 ms reakcioido)
+  handleButtons();
+
+  // 2. Beerkezett nyugta feldolgozasa
   if (ackFlag) {
     ackFlag = false;
     processAck();
   }
 
-  // 2. Csatornakereses
+  // 3. Csatornakereses (ha folyamatban van)
   handleSeek();
 
   bool linkOk = (lastAckMs > 0) && (millis() - lastAckMs < LINK_TIMEOUT_MS);
 
-  // 3. Link allapot naplozasa es kereses indítasa
+  // 4. Link allapot naplozasa es kereses inditasa
   if (!linkOk) {
     if (linkWasOk) {
-      Serial.println("\n[LINK] LOST - a merőegyseg nem valaszol.");
+      Serial.println("\n[LINK] LOST - a meroegyseg nem valaszol.");
       linkWasOk = false;
     }
     startSeek("nincs eletjel nyugta");
@@ -574,24 +527,21 @@ void loop() {
     linkWasOk = true;
   }
 
-  // 4. Eletjel a lezart csatornan (kereses kozben a handleSeek kuld)
+  // 5. Eletjel a lezart csatornan (kereses kozben a handleSeek kuld)
   if (!seekActive && millis() - lastHeartbeatMs >= HEARTBEAT_INTERVAL_MS) {
     lastHeartbeatMs = millis();
     sendPacket('H', 0);
   }
 
-  // 5. Elavult varolistas parancs eldobasa
+  // 6. Elavult varolistas parancs eldobasa
   if (pendingCmd != 0 && millis() - pendingCmdMs > PENDING_CMD_VALID_MS) {
     Serial.printf("[CMD] Varolistas parancs elavult, eldobva: %c\n", pendingCmd);
     pendingCmd = 0;
   }
 
-  // 6. Gombok
-  handleButtons();
-
-  // 7. Automatikus mely alvas (inaktivitas eseten)
+  // 7. Automatikus alvas (inaktivitas eseten)
   checkAutoSleep(linkOk);
 
-  // 8. Energiatakarekos kesleltetes: a FreeRTOS idle taszk futhat, csokkentve az aramfelvetelt
-  delay(15);
+  // 8. Rovid idle idores a CPU terheles csokkentesere
+  delay(5);
 }

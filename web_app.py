@@ -146,10 +146,17 @@ if menu == "View Measurements":
             date_str = str(row.get('created_at', ''))[:16].replace('T', ' ')
             p_num = row.get('pilot_number')
             p_name = row.get('pilot_name')
+            score = row.get('final_remaining')
+            score_txt = f"{score:.1f} pts" if score is not None else ""
             p_str = f"Pilot #{p_num}" if p_num else "Flight"
             if p_name:
                 p_str += f" ({p_name})"
-            measurement_options.append(f"{date_str} - {p_str}")
+            row_id = row.get('id', index + 1)
+            info_parts = [p_str]
+            if score_txt:
+                info_parts.append(score_txt)
+            info_parts.append(f"#{row_id}")
+            measurement_options.append(f"{date_str} - " + " | ".join(info_parts))
 
         selected_index = st.sidebar.selectbox("Select a measurement (Flight A):", range(len(measurement_options)), format_func=lambda x: measurement_options[x])
         
@@ -230,26 +237,9 @@ if menu == "View Measurements":
         curve_data = parse_curve_field(selected_row.get('curve', []))
         rem_curve = parse_curve_field(selected_row.get('remaining_curve', []))
         
-        # Ha régebbi mérésnél hiányozna a részletes görbe tömb, rekonstruáljuk a statisztikákból
-        if not curve_data or len(curve_data) == 0:
-            dur_ms = float(selected_row.get('duration_ms', 180000) or 180000)
-            score_val = float(selected_row.get('final_remaining', 10.0) if selected_row.get('final_remaining') is not None else 10.0)
-            avg_r = float(selected_row.get('avg_rms', 25000) or 25000)
-            max_r = float(selected_row.get('max_rms', avg_r * 1.3) or avg_r * 1.3)
-            pts_count = min(100, max(10, int(dur_ms / 1000)))
-            curve_data = []
-            rem_curve = []
-            for i in range(pts_count):
-                prog = i / max(1, pts_count - 1)
-                curve_data.append(int(avg_r))
-                rem_curve.append(round(max(0.0, 10.0 - (10.0 - score_val) * prog), 2))
-            if len(curve_data) > 5:
-                curve_data[pts_count // 2] = int(max_r)
-            selected_row['step'] = max(1, int((dur_ms / 100) / pts_count))
-        
         if curve_data and len(curve_data) > 0:
             step_val = selected_row.get('step', 1) or 1
-            sample_period = selected_row.get('sample_period_ms', 100) * step_val
+            sample_period = (selected_row.get('sample_period_ms') or 100) * step_val
             time_axis = [i * sample_period / 1000 for i in range(len(curve_data))]
             
             # Interaktív Plotly grafikon létrehozása két Y tengellyel
@@ -326,16 +316,9 @@ if menu == "View Measurements":
             # Ha be van kapcsolva a 2. repülés összehasonlítása (Flight B)
             if selected_compare_row:
                 curve_data_b = parse_curve_field(selected_compare_row.get('curve', []))
-                if not curve_data_b or len(curve_data_b) == 0:
-                    dur_ms_b = float(selected_compare_row.get('duration_ms', 180000) or 180000)
-                    avg_r_b = float(selected_compare_row.get('avg_rms', 25000) or 25000)
-                    pts_b = min(100, max(10, int(dur_ms_b / 1000)))
-                    curve_data_b = [int(avg_r_b)] * pts_b
-                    selected_compare_row['step'] = max(1, int((dur_ms_b / 100) / pts_b))
-
                 if curve_data_b and len(curve_data_b) > 0:
                     step_val_b = selected_compare_row.get('step', 1) or 1
-                    sample_period_b = selected_compare_row.get('sample_period_ms', 100) * step_val_b
+                    sample_period_b = (selected_compare_row.get('sample_period_ms') or 100) * step_val_b
                     time_axis_b = [i * sample_period_b / 1000 for i in range(len(curve_data_b))]
                     p_num_b = selected_compare_row.get('pilot_number', 1)
                     p_name_b = selected_compare_row.get('pilot_name', 'B')
@@ -365,6 +348,8 @@ if menu == "View Measurements":
                             ),
                             secondary_y=False,
                         )
+                else:
+                    st.caption("ℹ️ A kiválasztott összehasonlító méréshez (Flight B) nem érhető el részletes pontonkénti görbeadat.")
 
             # --- FIXÁLT SEGÉDVONALAK ---
             t_rms0 = float(selected_row.get('trained_rms_0') or selected_row.get('t_rms_0') or (config.get('trained_rms_0') if config else 0) or 0)
@@ -470,7 +455,7 @@ if menu == "View Measurements":
                 with cmp2:
                     st.metric("Peak Noise Difference", f"{d_db:+.1f} dB SPL", delta=f"{-d_db:+.1f} dB" if d_db != 0 else "0.0 dB")
         else:
-            st.info("No curve data for this measurement.")
+            st.info("ℹ️ Ehhez a korábbi méréshez nem áll rendelkezésre másodpercenkénti részletes görbe a felhőben (csak a fenti kártyákon látható összesített statisztikák: Átlag, Csúcs dB, Időtartam és Pontszám).")
 
         # Nyers adatok mutatása (opcionális)
         if st.checkbox("Show raw data"):
