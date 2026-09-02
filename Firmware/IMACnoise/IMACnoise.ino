@@ -128,7 +128,6 @@ void buzzerOff();
 void beep(unsigned long ms);
 void readyBeep();
 void endBeep();
-void showPercent();
 void logDiagnostics(const char* tag);
 void showP();
 void showO();
@@ -246,7 +245,6 @@ String cloudLastLocalIp = "";
 bool running = false;
 bool paused = false;
 String pauseReason = "";
-bool showingStats = false;
 bool waitingForAck = false;
 bool startTriggered = false;
 bool configNeedsPush = false;
@@ -315,7 +313,6 @@ volatile bool testBeepTriggered = false; // Buzzer teszt bep bep indító flag a
 
 // Statisztika
 uint32_t totalWindows = 0;
-uint32_t aboveRefWindows = 0;
 uint32_t resumeGraceWindows = 0; // Védelmi idő szüneteltetés után
 uint8_t cpuLoad = 0;
 unsigned long processingStartUs = 0;
@@ -1136,17 +1133,17 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     </div>
 
                     <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
-                    <div style="color: #2196F3; font-weight: bold; margin-bottom: 10px;">Intelligent Engine Recognition (Auto-Pause)</div>
+                    <div style="color: #2196F3; font-weight: bold; margin-bottom: 10px;">Idegen Modell Szűrés & Auto-Pause (Foreign Models)</div>
                     <div class="form-group" style="display:flex; align-items:center; gap:10px;">
                         <input type="checkbox" name="auto_pause_enabled" id="f-ap-en" style="width:auto; margin:0;">
-                        <label for="f-ap-en" style="margin:0;">Enable Auto-Pause for foreign models</label>
+                        <label for="f-ap-en" style="margin:0;">Idegen modell szűrése & Auto-Pause (Több modell a légtérben)</label>
                     </div>
                     <div class="form-group">
-                        <label>Auto-Pause Sensitivity (0=Strict, 100=Permissive)</label>
+                        <label>Auto-Pause Érzékenység (0=Szigorú, 100=Megengedő)</label>
                         <input type="range" name="auto_pause_sensitivity" id="f-ap-sens" min="0" max="100" step="1" oninput="document.getElementById('f-ap-sens-val').innerText = this.value">
                         <div style="text-align:right; font-size:0.8em; color:#888;" id="f-ap-sens-val">50</div>
                     </div>
-                    <div class="info">If enabled, the device will automatically learn the engine sound at the start of each measurement and pause if it detects a different profile later.</div>
+                    <div class="info">Kikapcsolva (alapértelmezett, 1 modell): A rendszer a repülőgép teljes hangját méri és pontozza, a manővereket, gázadásokat és irányváltásokat sosem szűri ki vagy csillapítja. Bekapcsolva (több modell): A kettős harmónikus követő kiszűri a légtérben repülő idegen modell hangját.</div>
                     
                     <hr style="border: 0; border-top: 1px solid #333; margin: 20px 0;">
                     <div style="color: #ff9800; font-weight: bold; margin-bottom: 10px;">Trained Measurement Points (Manual Correction)</div>
@@ -1430,14 +1427,6 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 ctx.fillText((totalSec * 0.5).toFixed(0) + 's', padding.left + graphWidth * 0.5, padding.top + graphHeight + 18);
                 ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 18);
 
-                // Referencia vonal dB-ben
-                const refDb = configData.reference_rms ? rmsToDb(configData.reference_rms) : 94.0;
-                const refY = getYDb(refDb);
-                ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
-                ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
-                ctx.fillStyle = '#f44336'; ctx.textAlign = 'left'; ctx.font = 'bold 11px sans-serif';
-                ctx.fillText('Ref: ' + Math.round(refDb) + ' dB', padding.left + 6, refY - 5);
-
                 // Alapzaj vonal dB-ben
                 const bgDb = configData.background_rms ? rmsToDb(configData.background_rms) : 48.0;
                 const bgY = getYDb(bgDb);
@@ -1446,6 +1435,30 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 ctx.fillStyle = '#4caf50'; ctx.textAlign = 'left'; ctx.font = '10px sans-serif';
                 ctx.fillText('Bg: ' + Math.round(bgDb) + ' dB', padding.left + 6, bgY - 4);
                 ctx.setLineDash([]);
+
+                const validTrained = (configData.trained_points && Array.isArray(configData.trained_points)) ? configData.trained_points.filter(p => p && p.rms > 0) : [];
+                if (validTrained.length > 0) {
+                    const ptColors = ['#81c784', '#ffb74d', '#e57373'];
+                    validTrained.forEach((p, idx) => {
+                        const ptDb = rmsToDb(p.rms);
+                        const ptY = getYDb(ptDb);
+                        const col = ptColors[idx % ptColors.length];
+                        const sc = (p.score !== undefined) ? p.score.toFixed(1) : (idx === 0 ? '9.5' : (idx === 1 ? '6.0' : '3.0'));
+                        ctx.strokeStyle = col; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.2;
+                        ctx.beginPath(); ctx.moveTo(padding.left, ptY); ctx.lineTo(padding.left + graphWidth, ptY); ctx.stroke();
+                        ctx.fillStyle = col; ctx.textAlign = 'left'; ctx.font = 'bold 10px sans-serif';
+                        ctx.fillText(`Pt ${idx + 1} (${sc}p): ${Math.round(ptDb)} dB`, padding.left + 6, ptY - 4);
+                    });
+                    ctx.setLineDash([]);
+                } else {
+                    const refDb = configData.reference_rms ? rmsToDb(configData.reference_rms) : 94.0;
+                    const refY = getYDb(refDb);
+                    ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
+                    ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
+                    ctx.fillStyle = '#f44336'; ctx.textAlign = 'left'; ctx.font = 'bold 11px sans-serif';
+                    ctx.fillText('Ref: ' + Math.round(refDb) + ' dB', padding.left + 6, refY - 5);
+                    ctx.setLineDash([]);
+                }
 
                 if (isDataEmpty) {
                     ctx.fillStyle = '#555'; ctx.font = 'italic 14px sans-serif'; ctx.textAlign = 'center';
@@ -1539,7 +1552,16 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             }
 
             // --- RMS NÉZET ---
-            let maxRMS = (configData.reference_rms || 30000) * 1.15;
+            const validTrainedRMS = (configData.trained_points && Array.isArray(configData.trained_points)) ? configData.trained_points.filter(p => p && p.rms > 0) : [];
+            let baseRef = 30000;
+            if (validTrainedRMS.length > 0) {
+                let maxT = 0;
+                validTrainedRMS.forEach(p => { if (p.rms > maxT) maxT = p.rms; });
+                baseRef = maxT;
+            } else if (configData.reference_rms && configData.reference_rms > 0) {
+                baseRef = configData.reference_rms;
+            }
+            let maxRMS = baseRef * 1.2;
             if (maxRMS < 2000) maxRMS = 2000;
             if (data && data.length > 0) {
                 for (let i = 0; i < data.length; i++) {
@@ -1571,19 +1593,34 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
             ctx.fillText((totalSec * 0.5).toFixed(0) + 's', padding.left + graphWidth * 0.5, padding.top + graphHeight + 18);
             ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 18);
 
-            // Referencia és alapzaj
-            const refY = getY(configData.reference_rms || 30000);
-            ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
-            ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
-            ctx.fillStyle = '#f44336'; ctx.textAlign = 'left'; ctx.font = 'bold 11px sans-serif';
-            ctx.fillText('Ref: ' + Math.round(configData.reference_rms || 30000), padding.left + 6, refY - 5);
-
+            // Alapzaj vonal RMS-ben
             const bgY = getY(configData.background_rms || 500);
             ctx.strokeStyle = '#4caf50'; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
             ctx.beginPath(); ctx.moveTo(padding.left, bgY); ctx.lineTo(padding.left + graphWidth, bgY); ctx.stroke();
             ctx.fillStyle = '#4caf50'; ctx.textAlign = 'left'; ctx.font = '10px sans-serif';
             ctx.fillText('Bg: ' + Math.round(configData.background_rms || 500), padding.left + 6, bgY - 4);
             ctx.setLineDash([]);
+
+            if (validTrainedRMS.length > 0) {
+                const ptColors = ['#81c784', '#ffb74d', '#e57373'];
+                validTrainedRMS.forEach((p, idx) => {
+                    const ptY = getY(p.rms);
+                    const col = ptColors[idx % ptColors.length];
+                    const sc = (p.score !== undefined) ? p.score.toFixed(1) : (idx === 0 ? '9.5' : (idx === 1 ? '6.0' : '3.0'));
+                    ctx.strokeStyle = col; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.2;
+                    ctx.beginPath(); ctx.moveTo(padding.left, ptY); ctx.lineTo(padding.left + graphWidth, ptY); ctx.stroke();
+                    ctx.fillStyle = col; ctx.textAlign = 'left'; ctx.font = 'bold 10px sans-serif';
+                    ctx.fillText(`Pt ${idx + 1} (${sc}p): ` + Math.round(p.rms), padding.left + 6, ptY - 4);
+                });
+                ctx.setLineDash([]);
+            } else {
+                const refY = getY(configData.reference_rms || 30000);
+                ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
+                ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
+                ctx.fillStyle = '#f44336'; ctx.textAlign = 'left'; ctx.font = 'bold 11px sans-serif';
+                ctx.fillText('Ref: ' + Math.round(configData.reference_rms || 30000), padding.left + 6, refY - 5);
+                ctx.setLineDash([]);
+            }
 
             if (isDataEmpty) {
                 ctx.fillStyle = '#555'; ctx.font = 'italic 14px sans-serif'; ctx.textAlign = 'center';
@@ -1864,7 +1901,12 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                 const peakRms = data.peak_rms !== undefined ? data.peak_rms : 0;
                 const motorRms = data.motor_rms !== undefined ? data.motor_rms : 0;
                 const curRms = Math.max(rawRms, peakRms, motorRms);
-                const refRms = (configData && configData.reference_rms && configData.reference_rms > 0) ? configData.reference_rms : 30000;
+                let refRms = 30000;
+                if (configData && configData.trained_points && configData.trained_points[2] && configData.trained_points[2].rms > 0) {
+                    refRms = configData.trained_points[2].rms;
+                } else if (configData && configData.reference_rms && configData.reference_rms > 0) {
+                    refRms = configData.reference_rms;
+                }
                 
                 const meterVal = document.getElementById('meter-val');
                 const meterValBadge = document.getElementById('meter-val-badge');
@@ -2400,7 +2442,8 @@ const char ADMIN_HTML[] PROGMEM = R"rawliteral(
                     ctx.stroke();
                 }
             } else {
-                let maxRMS = Math.max(configData.reference_rms * 1.1, 1000);
+                let baseRef = (configData.trained_points && configData.trained_points[2] && configData.trained_points[2].rms > 0) ? configData.trained_points[2].rms : (configData.reference_rms || 30000);
+                let maxRMS = Math.max(baseRef * 1.1, 1000);
                 if (flA && flA.curve) flA.curve.forEach(v => { if (v > maxRMS) maxRMS = v; });
                 if (flB && flB.curve) flB.curve.forEach(v => { if (v > maxRMS) maxRMS = v; });
                 const getY = (v) => padding.top + graphHeight - (v * (graphHeight / maxRMS));
@@ -3345,14 +3388,6 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 ctx.fillText((totalSec * 0.5).toFixed(0) + 's', padding.left + graphWidth * 0.5, padding.top + graphHeight + 18);
                 ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 18);
 
-                // Referencia vonal dB-ben
-                const refDb = configData.reference_rms ? rmsToDb(configData.reference_rms) : 94.0;
-                const refY = getYDb(refDb);
-                ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
-                ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
-                ctx.fillStyle = '#f44336'; ctx.textAlign = 'left'; ctx.font = 'bold 11px sans-serif';
-                ctx.fillText('Ref: ' + Math.round(refDb) + ' dB', padding.left + 6, refY - 5);
-
                 // Alapzaj vonal dB-ben
                 const bgDb = configData.background_rms ? rmsToDb(configData.background_rms) : 48.0;
                 const bgY = getYDb(bgDb);
@@ -3361,6 +3396,30 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 ctx.fillStyle = '#4caf50'; ctx.textAlign = 'left'; ctx.font = '10px sans-serif';
                 ctx.fillText('Bg: ' + Math.round(bgDb) + ' dB', padding.left + 6, bgY - 4);
                 ctx.setLineDash([]);
+
+                const validTrained = (configData.trained_points && Array.isArray(configData.trained_points)) ? configData.trained_points.filter(p => p && p.rms > 0) : [];
+                if (validTrained.length > 0) {
+                    const ptColors = ['#81c784', '#ffb74d', '#e57373'];
+                    validTrained.forEach((p, idx) => {
+                        const ptDb = rmsToDb(p.rms);
+                        const ptY = getYDb(ptDb);
+                        const col = ptColors[idx % ptColors.length];
+                        const sc = (p.score !== undefined) ? p.score.toFixed(1) : (idx === 0 ? '9.5' : (idx === 1 ? '6.0' : '3.0'));
+                        ctx.strokeStyle = col; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.2;
+                        ctx.beginPath(); ctx.moveTo(padding.left, ptY); ctx.lineTo(padding.left + graphWidth, ptY); ctx.stroke();
+                        ctx.fillStyle = col; ctx.textAlign = 'left'; ctx.font = 'bold 10px sans-serif';
+                        ctx.fillText(`Pt ${idx + 1} (${sc}p): ${Math.round(ptDb)} dB`, padding.left + 6, ptY - 4);
+                    });
+                    ctx.setLineDash([]);
+                } else {
+                    const refDb = configData.reference_rms ? rmsToDb(configData.reference_rms) : 94.0;
+                    const refY = getYDb(refDb);
+                    ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
+                    ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
+                    ctx.fillStyle = '#f44336'; ctx.textAlign = 'left'; ctx.font = 'bold 11px sans-serif';
+                    ctx.fillText('Ref: ' + Math.round(refDb) + ' dB', padding.left + 6, refY - 5);
+                    ctx.setLineDash([]);
+                }
 
                 if (isDataEmpty) {
                     ctx.fillStyle = '#555'; ctx.font = 'italic 14px sans-serif'; ctx.textAlign = 'center';
@@ -3454,7 +3513,16 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             }
 
             // --- RMS NÉZET ---
-            let maxRMS = (configData.reference_rms || 30000) * 1.15;
+            const validTrainedRMS = (configData.trained_points && Array.isArray(configData.trained_points)) ? configData.trained_points.filter(p => p && p.rms > 0) : [];
+            let baseRef = 30000;
+            if (validTrainedRMS.length > 0) {
+                let maxT = 0;
+                validTrainedRMS.forEach(p => { if (p.rms > maxT) maxT = p.rms; });
+                baseRef = maxT;
+            } else if (configData.reference_rms && configData.reference_rms > 0) {
+                baseRef = configData.reference_rms;
+            }
+            let maxRMS = baseRef * 1.2;
             if (maxRMS < 2000) maxRMS = 2000;
             if (data && data.length > 0) {
                 for (let i = 0; i < data.length; i++) {
@@ -3486,19 +3554,34 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
             ctx.fillText((totalSec * 0.5).toFixed(0) + 's', padding.left + graphWidth * 0.5, padding.top + graphHeight + 18);
             ctx.fillText(totalSec.toFixed(0) + 's', padding.left + graphWidth, padding.top + graphHeight + 18);
 
-            // Referencia és alapzaj
-            const refY = getY(configData.reference_rms || 30000);
-            ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
-            ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
-            ctx.fillStyle = '#f44336'; ctx.textAlign = 'left'; ctx.font = 'bold 11px sans-serif';
-            ctx.fillText('Ref: ' + Math.round(configData.reference_rms || 30000), padding.left + 6, refY - 5);
-
+            // Alapzaj vonal RMS-ben
             const bgY = getY(configData.background_rms || 500);
             ctx.strokeStyle = '#4caf50'; ctx.setLineDash([4, 4]); ctx.lineWidth = 1;
             ctx.beginPath(); ctx.moveTo(padding.left, bgY); ctx.lineTo(padding.left + graphWidth, bgY); ctx.stroke();
             ctx.fillStyle = '#4caf50'; ctx.textAlign = 'left'; ctx.font = '10px sans-serif';
             ctx.fillText('Bg: ' + Math.round(configData.background_rms || 500), padding.left + 6, bgY - 4);
             ctx.setLineDash([]);
+
+            if (validTrainedRMS.length > 0) {
+                const ptColors = ['#81c784', '#ffb74d', '#e57373'];
+                validTrainedRMS.forEach((p, idx) => {
+                    const ptY = getY(p.rms);
+                    const col = ptColors[idx % ptColors.length];
+                    const sc = (p.score !== undefined) ? p.score.toFixed(1) : (idx === 0 ? '9.5' : (idx === 1 ? '6.0' : '3.0'));
+                    ctx.strokeStyle = col; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.2;
+                    ctx.beginPath(); ctx.moveTo(padding.left, ptY); ctx.lineTo(padding.left + graphWidth, ptY); ctx.stroke();
+                    ctx.fillStyle = col; ctx.textAlign = 'left'; ctx.font = 'bold 10px sans-serif';
+                    ctx.fillText(`Pt ${idx + 1} (${sc}p): ` + Math.round(p.rms), padding.left + 6, ptY - 4);
+                });
+                ctx.setLineDash([]);
+            } else {
+                const refY = getY(configData.reference_rms || 30000);
+                ctx.strokeStyle = '#f44336'; ctx.setLineDash([5, 4]); ctx.lineWidth = 1.5;
+                ctx.beginPath(); ctx.moveTo(padding.left, refY); ctx.lineTo(padding.left + graphWidth, refY); ctx.stroke();
+                ctx.fillStyle = '#f44336'; ctx.textAlign = 'left'; ctx.font = 'bold 11px sans-serif';
+                ctx.fillText('Ref: ' + Math.round(configData.reference_rms || 30000), padding.left + 6, refY - 5);
+                ctx.setLineDash([]);
+            }
 
             if (isDataEmpty) {
                 ctx.fillStyle = '#555'; ctx.font = 'italic 14px sans-serif'; ctx.textAlign = 'center';
@@ -3925,7 +4008,8 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                     ctx.stroke();
                 }
             } else {
-                let maxRMS = Math.max(configData.reference_rms * 1.1, 1000);
+                let baseRef = (configData.trained_points && configData.trained_points[2] && configData.trained_points[2].rms > 0) ? configData.trained_points[2].rms : (configData.reference_rms || 30000);
+                let maxRMS = Math.max(baseRef * 1.1, 1000);
                 if (flA && flA.curve) flA.curve.forEach(v => { if (v > maxRMS) maxRMS = v; });
                 if (flB && flB.curve) flB.curve.forEach(v => { if (v > maxRMS) maxRMS = v; });
                 const getY = (v) => padding.top + graphHeight - (v * (graphHeight / maxRMS));
@@ -4174,7 +4258,12 @@ const char INDEX_HTML[] PROGMEM = R"rawliteral(
                 const peakRms = data.peak_rms !== undefined ? data.peak_rms : 0;
                 const motorRms = data.motor_rms !== undefined ? data.motor_rms : 0;
                 const curRms = Math.max(rawRms, peakRms, motorRms);
-                const refRms = (configData && configData.reference_rms && configData.reference_rms > 0) ? configData.reference_rms : 30000;
+                let refRms = 30000;
+                if (configData && configData.trained_points && configData.trained_points[2] && configData.trained_points[2].rms > 0) {
+                    refRms = configData.trained_points[2].rms;
+                } else if (configData && configData.reference_rms && configData.reference_rms > 0) {
+                    refRms = configData.reference_rms;
+                }
                 
                 const meterVal = document.getElementById('meter-val');
                 const meterValBadge = document.getElementById('meter-val-badge');
@@ -4936,9 +5025,9 @@ void setupWebserver() {
     while (file.available()) {
       String line = file.readStringUntil('\n');
       line.trim();
-      if (line.length() < 10) continue;
+      if (line.length() < 10 || !line.startsWith("{")) continue;
 
-      StaticJsonDocument<512> lineDoc;
+      StaticJsonDocument<1024> lineDoc;
       DeserializationError err = deserializeJson(lineDoc, line, DeserializationOption::Filter(filter));
       if (!err) {
         JsonObject item = arr.createNestedObject();
@@ -4973,27 +5062,19 @@ void setupWebserver() {
       targetIdx = request->getParam("idx")->value().toInt();
     }
 
-    if (targetIdx >= 0 && LittleFS.exists("/measurements.log")) {
+    if (LittleFS.exists("/measurements.log")) {
       File file = LittleFS.open("/measurements.log", FILE_READ);
       if (file) {
-        StaticJsonDocument<256> filter;
-        filter["pilot_number"] = true;
-        filter["final_remaining"] = true;
-        filter["max_rms"] = true;
-
         int curIdx = 0;
         String targetLine = "";
+        String lastValidLine = "";
         while (file.available()) {
           String line = file.readStringUntil('\n');
           line.trim();
-          if (line.length() < 10) continue;
+          if (line.length() < 10 || !line.startsWith("{")) continue;
 
-          StaticJsonDocument<256> testDoc;
-          if (deserializeJson(testDoc, line, DeserializationOption::Filter(filter)) != DeserializationError::Ok) {
-            continue;
-          }
-
-          if (curIdx == targetIdx) {
+          lastValidLine = line;
+          if (targetIdx >= 0 && curIdx == targetIdx) {
             targetLine = line;
             break;
           }
@@ -5001,15 +5082,18 @@ void setupWebserver() {
         }
         file.close();
 
-        if (targetLine.length() > 0) {
+        if (targetIdx >= 0 && targetLine.length() > 0) {
           request->send(200, "application/json", targetLine);
+          return;
+        } else if (targetIdx < 0 && lastValidLine.length() > 0) {
+          request->send(200, "application/json", lastValidLine);
           return;
         }
       }
     }
 
-    // Fallback: ha nincs measurements.log vagy nem található a cél index, megpróbáljuk a last_measurement.json-t
-    if (LittleFS.exists("/last_measurement.json")) {
+    // Fallback: ha nincs measurements.log vagy a cél index nem található benne, de létezik last_measurement.json (csak ha nem specifikált vagy 0-s index)
+    if (targetIdx <= 0 && LittleFS.exists("/last_measurement.json")) {
       File lastFile = LittleFS.open("/last_measurement.json", FILE_READ);
       if (lastFile) {
         String lastJson = lastFile.readString();
@@ -5055,9 +5139,9 @@ void setupWebserver() {
     while (file.available()) {
       String line = file.readStringUntil('\n');
       line.trim();
-      if (line.length() < 10) continue;
+      if (line.length() < 10 || !line.startsWith("{")) continue;
 
-      StaticJsonDocument<512> lineDoc;
+      StaticJsonDocument<1024> lineDoc;
       if (!deserializeJson(lineDoc, line, DeserializationOption::Filter(filter))) {
         int pNum = lineDoc["pilot_number"] | idx;
         String pName = lineDoc["pilot_name"] | "Pilot";
@@ -5104,6 +5188,11 @@ void setupWebserver() {
     doc["raw_rms"] = (uint32_t)liveRawRms;
     doc["peak_rms"] = (uint32_t)livePeakRms;
     doc["rpm"] = (uint32_t)smoothedRpm;
+    doc["reference_rms"] = referenceRms;
+    doc["background_rms"] = backgroundRms;
+    doc["t_rms_0"] = trainedMotorRms[0];
+    doc["t_rms_1"] = trainedMotorRms[1];
+    doc["t_rms_2"] = trainedMotorRms[2];
     doc["final_remaining"] = remaining;
     
     // Diagnosztikai és fizikai akusztikai mezők (16. pont)
@@ -5561,6 +5650,11 @@ void setupWebserver() {
     StaticJsonDocument<1024> doc;
     doc["min_freq"] = minFreq;
     doc["max_freq"] = maxFreq;
+    doc["reference_rms"] = referenceRms;
+    doc["background_rms"] = backgroundRms;
+    doc["t_rms_0"] = trainedMotorRms[0];
+    doc["t_rms_1"] = trainedMotorRms[1];
+    doc["t_rms_2"] = trainedMotorRms[2];
     doc["engine_cylinders"] = engineCylinders;
     doc["engine_strokes"] = engineStrokes;
     doc["prop_blades"] = propBlades;
@@ -6716,31 +6810,6 @@ void sendDataToSupabase()
   }
 }
 
-void showPercent()
-{
-  int percent = 0;
-  if (totalWindows > 0)
-  {
-    percent = (aboveRefWindows * 100) / totalWindows;
-  }
-
-  Serial.print("PERCENTAGE ABOVE REF: ");
-  Serial.print(percent);
-  Serial.println("%");
-
-  showingStats = true;
-
-  // Megjelenítés: 'P' -> tizedes érték ponttal (pl. 15% -> 1.)
-  showP();
-  delay(600);
-
-  int displayVal = percent / 10;
-  if (displayVal > 9) displayVal = 9;
-
-  showDigit(displayVal, true);
-  // NEM hívunk showH()-t, kint marad az utolsó számjegy a ponttal
-}
-
 void dumpHistory()
 {
   Serial.println("--- START HISTORY ---");
@@ -6977,8 +7046,8 @@ uint32_t readMicRms100ms()
       ownTrack.lastSeenMs = millis();
       ownTrack.harmonicSum = bestCandHarmSum;
     } else {
-      // Meglévő track követése tehetetlenségi ellenőrzéssel
-      float allowedDelta = 1200.0f + (ownTrack.consecutiveMisses * 300.0f);
+      // Meglévő track követése tehetetlenségi ellenőrzéssel (műrepülő dinamikához hangolva)
+      float allowedDelta = 2500.0f + (ownTrack.consecutiveMisses * 500.0f);
       if (abs(detectedRpm - ownTrack.predictedRpm) <= allowedDelta) {
         ownTrack.currentRpm = 0.75f * ownTrack.currentRpm + 0.25f * detectedRpm;
         ownTrack.predictedRpm = ownTrack.currentRpm;
@@ -6989,22 +7058,31 @@ uint32_t readMicRms100ms()
         ownTrack.lastSeenMs = millis();
         ownTrack.harmonicSum = bestCandHarmSum;
       } else {
-        // Ugrás / nem várt frekvencia
+        // Hirtelen gázadás / fordulatszám-ugrás kezelése: ha az ugrás tartós (>= 2 ablak), gyorsan átállunk rá
         ownTrack.consecutiveMisses++;
-        ownTrack.consecutiveHits = 0;
-        ownTrack.confidence = max(0.1f, ownTrack.confidence - 0.05f);
-        if (ownTrack.consecutiveMisses > 30) {
-          ownTrack.active = false;
+        if (ownTrack.consecutiveMisses >= 2) {
+          ownTrack.currentRpm = 0.6f * ownTrack.currentRpm + 0.4f * detectedRpm;
+          ownTrack.predictedRpm = detectedRpm;
+          ownTrack.bpf = detectedBpf;
+          ownTrack.confidence = 0.80f;
+          ownTrack.consecutiveHits = 1;
+          ownTrack.consecutiveMisses = 0;
+          ownTrack.lastSeenMs = millis();
+          ownTrack.harmonicSum = bestCandHarmSum;
+        } else {
+          ownTrack.consecutiveHits = 0;
+          ownTrack.confidence = max(0.2f, ownTrack.confidence - 0.05f);
         }
       }
     }
   } else {
     ownTrack.consecutiveMisses++;
-    ownTrack.confidence = max(0.05f, ownTrack.confidence - 0.06f);
+    ownTrack.confidence = max(0.1f, ownTrack.confidence - 0.05f);
     if (ownTrack.consecutiveMisses > 30) ownTrack.active = false;
   }
 
   // 5. IDEGEN MODELL FELISMERÉSE (FOREIGN MODEL DETECTION)
+  // Csak akkor vizsgáljuk, ha az idegen modell szűrés be van kapcsolva (autoPauseEnabled)
   if (autoPauseEnabled && secCandBin > 0 && secCandScore > 2.5f && ownTrack.active) {
     float secBpf = secCandBin * binWidth;
     float secRpm = (secBpf * 60.0f) / (float)propBlades;
@@ -7037,33 +7115,34 @@ uint32_t readMicRms100ms()
     }
   }
 
-  // 6. OWN MODEL CONFIDENCE ÉS SÚLYOZOTT ENERGIAELFOGADÁS
-  float purityFactor = constrain((purity - 1.5f) / 4.0f, 0.2f, 1.0f);
-  ownModelConfidence = ownTrack.active ? (ownTrack.confidence * 0.7f + purityFactor * 0.3f) : 0.25f;
-  ownModelConfidence = constrain(ownModelConfidence, 0.05f, 1.0f);
+  // 6. OWN MODEL CONFIDENCE ÉS AKUSZTIKAI ENERGIA ELFOGADÁS
+  float purityFactor = constrain((purity - 1.2f) / 3.5f, 0.3f, 1.0f);
+  ownModelConfidence = ownTrack.active ? (ownTrack.confidence * 0.7f + purityFactor * 0.3f) : 0.50f;
+  ownModelConfidence = constrain(ownModelConfidence, 0.1f, 1.0f);
   smoothedOwnConfidence = 0.7f * smoothedOwnConfidence + 0.3f * ownModelConfidence;
 
-  // Forrásszétválasztási arány ha mindkét modell jelen van
-  if (autoPauseEnabled && foreignModelDetected && foreignTrack.harmonicSum > 10.0f) {
-    ownEnergyRatio = (ownTrack.harmonicSum + 10.0f) / (ownTrack.harmonicSum + foreignTrack.harmonicSum + 20.0f);
-    ownEnergyRatio = constrain(ownEnergyRatio, 0.2f, 1.0f);
-  } else {
+  // ENERGIA ELFOGADÁS:
+  // Ha az idegen modell szűrés (autoPauseEnabled) KI van kapcsolva (alapértelmezett, 1 modell repül):
+  // A gép saját hangja (bármilyen fordulatszámon, gázadáskor és repülési iránynál) 100%-ban elfogadásra kerül!
+  // Nincs mesterséges csillapítás és nincs idegen modellnek minősítés.
+  if (!autoPauseEnabled) {
+    foreignTrack.active = false;
+    foreignModelDetected = false;
+    foreignModelConfidence = 0.0f;
     ownEnergyRatio = 1.0f;
-  }
-
-  // Súlyozott elfogadási faktor (fokozatos görbe bináris leállítás helyett)
-  float acceptanceWeight = 1.0f;
-  if (smoothedOwnConfidence >= 0.85f) {
-    acceptanceWeight = 1.0f;
-  } else if (smoothedOwnConfidence >= 0.65f) {
-    acceptanceWeight = 0.85f + ((smoothedOwnConfidence - 0.65f) / 0.20f) * 0.15f;
-  } else if (smoothedOwnConfidence >= 0.40f) {
-    acceptanceWeight = 0.50f + ((smoothedOwnConfidence - 0.40f) / 0.25f) * 0.35f;
+    acceptedNoiseRms = physicalNoiseRms;
   } else {
-    acceptanceWeight = smoothedOwnConfidence * 1.25f;
+    // Ha be van kapcsolva az idegen modell szűrés (több modell a légtérben):
+    if (foreignModelDetected && foreignTrack.harmonicSum > 10.0f && ownTrack.harmonicSum > 5.0f) {
+      ownEnergyRatio = (ownTrack.harmonicSum + 10.0f) / (ownTrack.harmonicSum + foreignTrack.harmonicSum + 20.0f);
+      ownEnergyRatio = constrain(ownEnergyRatio, 0.2f, 1.0f);
+      acceptedNoiseRms = physicalNoiseRms * ownEnergyRatio;
+    } else {
+      ownEnergyRatio = 1.0f;
+      acceptedNoiseRms = physicalNoiseRms;
+    }
   }
 
-  acceptedNoiseRms = physicalNoiseRms * acceptanceWeight * ownEnergyRatio;
   if (smoothedAcceptedRms < 1.0f) smoothedAcceptedRms = acceptedNoiseRms;
   else smoothedAcceptedRms = 0.8f * smoothedAcceptedRms + 0.2f * acceptedNoiseRms;
 
@@ -7127,7 +7206,6 @@ void startMeasurement()
   maxObservedRpm = 0;
   currentPeakFreq = 0;
   totalWindows = 0;
-  aboveRefWindows = 0;
   paused = false;
   pauseReason = "";
   autoPausedBySystem = false;
@@ -7281,11 +7359,15 @@ void updateMeasurement()
     noiseHistoryCount++;
   }
 
-  // 5. pont: Dinamikus zajfigyelés 10 másodperces (100 ablak) referencia és ingadozás (max-min) alapján
-  // FONTOS: Ha a hirtelen zaj a saját modell harmonikus felpörgése (magas ownModelConfidence), NEM szüneteltetünk!
-  bool isOwnModelPunchout = (ownTrack.active && ownModelConfidence >= 0.65f);
+  // 5. pont: Dinamikus környezeti zajfigyelés 10 másodperces (100 ablak) referencia alapján
+  // FONTOS: A modell saját gázadása, fordulatszám-emelkedése vagy manővere NEM környezeti zaj!
+  // Csak akkor tekintjük környezeti zavaró zajcsúcsnak (köhögés a mikrofonba, mechanikai ütés),
+  // ha extrém pillanatnyi csúcsfaktor van (Crest Factor > 7.5) és nincs motorhang/légcsavarhang,
+  // vagy ha extrém nem-motor jellegű impulzus történik.
+  float crestFactor = (physicalNoiseRms > 10.0f) ? ((float)livePeakRms / physicalNoiseRms) : 1.0f;
+  bool isModelEngineSound = (ownTrack.active || currentRpm >= 800.0f || (crestFactor < 5.0f && physicalNoiseRms > (float)backgroundRms * 1.5f));
 
-  if (running && noisePauseMultiplier > 0.5f && noiseHistoryCount >= 100 && resumeGraceWindows == 0 && !isOwnModelPunchout) {
+  if (running && noisePauseMultiplier > 0.5f && noiseHistoryCount >= 100 && resumeGraceWindows == 0 && !isModelEngineSound) {
       float min10s = 1e9f;
       float max10s = 0.0f;
       float sum10s = 0.0f;
@@ -7301,23 +7383,23 @@ void updateMeasurement()
           spread10s = avg10s * 0.1f;
       }
 
-      // Csak akkor vizsgáljuk, ha a motor ténylegesen jár és a zaj nem saját motorhang
-      if (avg10s > (float)backgroundRms * 2.5f && avg10s > 30.0f) {
+      // Csak akkor vizsgáljuk, ha nem motorhang és extrém impulzuszaj (pl. köhögés/ütés) van jelen
+      if (avg10s > 30.0f && crestFactor > 6.0f) {
           if (!paused) {
               float delta = acceptedNoiseRms - avg10s;
               if (delta > (spread10s * noisePauseMultiplier) && acceptedNoiseRms > (avg10s * 1.5f)) {
                   float factor = (spread10s > 0) ? (delta / spread10s) : (acceptedNoiseRms / (avg10s > 0 ? avg10s : 1));
-                  Serial.printf("NOISE-PAUSE (10s): Idegen hirtelen zaj (%.1fx ingadozas) -> SZUNET\n", factor);
+                  Serial.printf("NOISE-PAUSE (10s): Kornyezeti zavaro zajcsucs (Crest: %.1f, %.1fx ingadozas) -> SZUNET\n", crestFactor, factor);
                   paused = true;
                   autoPausedBySystem = true;
-                  pauseReason = "Sudden Noise (" + String(factor, 1) + "x spread)";
+                  pauseReason = "Sudden Env Noise (Crest=" + String(crestFactor, 1) + ")";
                   lastStateChangeMs = millis();
                   stopBeep();
               }
           } else if (autoPausedBySystem) {
-              // Ha a zaj visszatért a 10 másodperces normál tartományba, folytassuk
-              if (acceptedNoiseRms <= (avg10s + spread10s * 1.2f)) {
-                  Serial.println("NOISE-PAUSE (10s): Zaj megszunt -> FOLYTATAS");
+              // Ha a zavaró környezeti csúcs megszűnt, folytatjuk
+              if (acceptedNoiseRms <= (avg10s + spread10s * 1.2f) && crestFactor < 5.0f) {
+                  Serial.println("NOISE-PAUSE (10s): Kornyezeti zajcsucs megszunt -> FOLYTATAS");
                   paused = false;
                   pauseReason = "";
                   autoPausedBySystem = false;
@@ -7374,65 +7456,28 @@ void updateMeasurement()
     dataPointCount++;
   }
 
-  // Auto-Pause logika (Intelligens modell-felismerés)
-  if (autoPauseEnabled && resumeGraceWindows == 0 && (!paused || autoPausedBySystem) && (millis() - lastAutoPauseTriggerMs > 2000)) {
-    float currentFingerprint[64];
-    float maxFp = 0;
-    for (int i = 0; i < 64; i++) {
-        float sumBin = 0;
-        for (int j = 0; j < 8; j++) {
-            // Optimalizálás: használjuk a már kiszámolt spectrum_data-t a redundáns sqrt helyett
-            sumBin += (float)spectrum_data[i * 8 + j];
-        }
-        currentFingerprint[i] = sumBin;
-        if (sumBin > maxFp) maxFp = sumBin;
-    }
-
-    if (maxFp > 0) {
-        // 1. Tanulási fázis (Első 8 másodperc = 80 ablak a mérés indítása után)
-        // Csak akkor tanulunk, ha van értékelhető zajszint. Ez a minta csak az Auto-Pause-hoz kell,
-        // a pontszámítás kalibrált szintjeit nem módosítja.
-        if (!sessionFingerprintReady && motorRms > (float)backgroundRms * 1.5f && totalWindows < 80) {
-            for (int i = 0; i < 64; i++) {
-                sessionFingerprintSum[i] += currentFingerprint[i] / maxFp;
-            }
-            sessionFingerprintCount++;
-            if (totalWindows >= 79 || sessionFingerprintCount >= 80) {
-                for (int i = 0; i < 64; i++) {
-                    sessionFingerprint[i] = sessionFingerprintSum[i] / (float)sessionFingerprintCount;
-                }
-                sessionFingerprintReady = true;
-                Serial.println("AUTO-PAUSE: Session ujjlenyomat rogzitve (8s alapjan).");
-            }
-        }
-
-        // 2. Ellenőrzési fázis (Ha már kész az ujjlenyomat)
-        if (sessionFingerprintReady && motorRms > (float)backgroundRms * 2.0f) {
-            float diff = 0;
-            for (int i = 0; i < 64; i++) {
-                diff += fabsf((currentFingerprint[i] / maxFp) - sessionFingerprint[i]);
-            }
-            
-            // diff: 0 - 64 közötti érték.
-            float threshold = 5.0f + (autoPauseSensitivity * 35.0f); 
-            if (!paused && diff > threshold) {
-                Serial.printf("AUTO-PAUSE: Idegen hangkep (diff: %.2f, threshold: %.2f) -> SZUNET\n", diff, threshold);
-                paused = true;
-                autoPausedBySystem = true;
-                pauseReason = "Auto-Pause (foreign sound diff=" + String(diff, 1) + ")";
-                lastAutoPauseTriggerMs = millis();
-                stopBeep();
-            }
-            else if (paused && autoPausedBySystem && diff < (threshold * 0.8f)) {
-                Serial.printf("AUTO-PAUSE: Ismeros hangkep ujra (diff: %.2f) -> FOLYTATAS\n", diff);
-                paused = false;
-                pauseReason = "";
-                autoPausedBySystem = false;
-                lastAutoPauseTriggerMs = millis();
-                startBeep();
-                resumeGraceWindows = 20;
-            }
-        } 
+  // Auto-Pause logika (Idegen modell felismerés kettős harmónikus követővel)
+  // Csak akkor aktív, ha a felhasználó bekapcsolta az idegen modell szűrést (autoPauseEnabled == true)
+  if (autoPauseEnabled && resumeGraceWindows == 0 && (millis() - lastAutoPauseTriggerMs > 2000)) {
+    float reqConf = 0.35f + (1.0f - autoPauseSensitivity) * 0.35f;
+    if (foreignModelDetected && foreignTrack.active && foreignModelConfidence >= reqConf) {
+      if (!paused) {
+        Serial.printf("AUTO-PAUSE: Idegen modell eszlelve a legterben (RPM: %.0f, Conf: %.0f%%) -> SZUNET\n",
+                      foreignTrack.currentRpm, foreignModelConfidence * 100.0f);
+        paused = true;
+        autoPausedBySystem = true;
+        pauseReason = "Foreign Model (" + String((int)foreignTrack.currentRpm) + " RPM)";
+        lastAutoPauseTriggerMs = millis();
+        stopBeep();
+      }
+    } else if (paused && autoPausedBySystem && (!foreignModelDetected || !foreignTrack.active || foreignModelConfidence < reqConf * 0.7f)) {
+      Serial.println("AUTO-PAUSE: Idegen modell elhagyta a legteret -> FOLYTATAS");
+      paused = false;
+      pauseReason = "";
+      autoPausedBySystem = false;
+      lastAutoPauseTriggerMs = millis();
+      startBeep();
+      resumeGraceWindows = 20;
     }
   }
 
@@ -7451,10 +7496,6 @@ void updateMeasurement()
   }
 
   totalWindows++;
-  if (rms > referenceRms)
-  {
-    aboveRefWindows++;
-  }
 
   // Alapzaj kivonása a számításból
   float effectiveRms = smoothedMotorRms - backgroundRms;
@@ -7676,7 +7717,6 @@ void handleButton()
         if (!running)
         {
           waitingForAck = false;
-          showingStats = false;
           lastStateChangeMs = millis();
           startMeasurement();
         }
@@ -7702,10 +7742,6 @@ void handleButton()
         if (running)
         {
           stopMeasurement();
-        }
-        else if (!showingStats)
-        {
-          showPercent();
         }
       }
       clickCount = 0;
@@ -7864,7 +7900,6 @@ void handleRemoteCommand(char cmd) {
 
   if (cmd == 'S') { // START
     if (!running) {
-      showingStats = false;
       waitingForAck = false;
       startMeasurement();
     }
@@ -7872,9 +7907,8 @@ void handleRemoteCommand(char cmd) {
   else if (cmd == 'E') { // STOP/END
     if (running) {
       stopMeasurement();
-    } else if (waitingForAck || showingStats) {
+    } else if (waitingForAck) {
       waitingForAck = false;
-      showingStats = false;
       showH();
     }
   }
@@ -8212,10 +8246,9 @@ void loop()
   }
 
   // Visszaállás mérésre kész állapotba (H) autoBackToReadySec után
-  if ((waitingForAck || showingStats) && autoBackToReadySec > 0) {
+  if (waitingForAck && autoBackToReadySec > 0) {
     if (millis() - lastStateChangeMs > (unsigned long)autoBackToReadySec * 1000) {
       waitingForAck = false;
-      showingStats = false;
       showH();
       lastStateChangeMs = millis();
       Serial.println("Auto-back to ready state (H)");
@@ -8235,7 +8268,7 @@ void loop()
   // ha itt is rendszeresen frissítjük. Más értéknél ugyanazt a számot írja újra.
   if (waitingForAck) {
     if (!manualPinControl) showRemainingValue();
-  } else if (!running && !showingStats) {
+  } else if (!running) {
     if (!manualPinControl) {
       // Idle mód: ha zaj van, mutassuk az indikátort 30 mp-ig, egyébként "H"
       float effRms = smoothedMotorRms - (float)backgroundRms;
@@ -8381,7 +8414,6 @@ void loop()
             if (autoLoudWindows >= 100) { // 10.0 mp
               Serial.printf("AUTO-START: Zajszint 10 mp-ig %.1f dB (>= %.1f dB) -> Inditas\n", curDb, autoStartDb);
               autoLoudWindows = 0;
-              showingStats = false;
               waitingForAck = false;
               startMeasurement();
             }

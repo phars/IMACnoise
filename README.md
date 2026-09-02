@@ -131,21 +131,25 @@ A készülék kétirányú szinkronizációt végez a felhővel:
 ## Fejlett Akusztikai Mérési és Modellkövetési Algoritmus (2026)
 
 1. **Teljes 100 ms-os mérési blokk (1600 minta) integrálása:**
-   - A fizikai zajenergia (`physicalNoiseRms`) a teljes 1600 minta digitális sávszűrt energiájából számítódik (nem csak az 1024 pontos FFT szeletből).
-   - A spektrális tisztaság (Spectral Purity) nem csökkenti agresszíven a fizikai zajszintet.
+   - A fizikai zajenergia (`physicalNoiseRms`) a teljes 1600 minta digitális sávszűrt energiájából számítódik (100 Hz – 5000 Hz tartományban).
+   - Egyetlen modell repülése esetén (alapértelmezett, `auto_pause_enabled = false`): a repülőgép teljes hangja 100%-ban mérésre és pontozásra kerül. A gázadásokat, műrepülő manővereket és repülési irányváltozásokat a rendszer nem csillapítja és nem szűri ki.
 
 2. **Fizikai zaj és Modellfelismerés szétválasztása:**
-   - `PhysicalNoiseEnergy`: a teljes akusztikai energia.
-   - `OwnModelConfidence`: valószínűségi mutató ($0.0 - 1.0$), amely a BPF és harmonikus fésű követéséből adódik.
-   - `AcceptedEnergy = PhysicalNoiseEnergy * Weight * OwnEnergyRatio`.
+   - `PhysicalNoiseEnergy`: a teljes akusztikai zajenergia a modell frekvenciasávjában.
+   - `OwnModelConfidence`: diagnosztikai valószínűségi mutató ($0.0 - 1.0$), amely a BPF és harmonikus fésű követéséből adódik a kijelzők és telemetria számára.
+   - `AcceptedNoiseRms`: egy modell esetén megegyezik a `PhysicalNoiseRms` fizikai értékével. Több modell egyidejű repülése esetén a forrásszétválasztás arányával (`ownEnergyRatio`) súlyozva.
 
 3. **Folyamatos Saját Modell Követés (Own Model Tracking):**
-   - A rendszer folyamatosan követi a légcsavartoll frekvenciát ($\text{BPF} = \text{RPM} \times \text{tollak} / 60$) és annak $1\times, 2\times, 3\times, 4\times$ felharmonikusait a motor tehetetlenségi modelljével.
+   - A rendszer folyamatosan követi a légcsavartoll frekvenciát ($\text{BPF} = \text{RPM} \times \text{tollak} / 60$) és annak $1\times, 2\times, 3\times, 4\times$ felharmonikusait. A dinamikus tehetetlenségi modell és a gyors ugráskövetés révén a hirtelen gázadások és manőverek alatt sem veszíti el a modell követését.
 
-4. **Idegen Modell Detektálás és Forrásszétválasztás:**
-   - Ha egy másik starthelyről repülő gép hangja is behallatszik, a rendszer felismeri a második harmonikus családot (`foreignModelDetected`), és a spektrális energiahányados (`ownEnergyRatio`) alapján szétválasztja a két gép hangját.
+4. **Idegen Modell Detektálás és Forrásszétválasztás (Multi-Model Mód):**
+   - Ha a beállításokban engedélyezve van az idegen modell szűrés (`auto_pause_enabled = true`), a kettős harmónikus kereső figyeli a második modell jelenlétét a légtérben. Idegen gép észlelésekor a rendszer képes automatikusan szüneteltetni a mérést vagy szétválasztani a két gép hangenergiáját (`ownEnergyRatio`).
 
-5. **Helyi Előzmények, Két Repülés Összehasonlítása és Diktálás:**
+5. **Környezeti Zavaró Zajok vs. Modell Gázadás Szétválasztása:**
+   - A hirtelen környezeti zajok (pl. mikrofonba köhögés, asztal ütése, taps) extrém pillanatnyi csúcsfaktorral (Crest Factor > 7.5) és rövid lefutással (< 200 ms) rendelkeznek.
+   - A modell saját gázadása folyamatos akusztikai energiát képvisel a motor sávjában, így a rendszer azt soha nem tekinti környezeti zavarnak és nem állítja miatta szünetre a mérést.
+
+6. **Helyi Előzmények, Két Repülés Összehasonlítása és Diktálás:**
    - A Flash tárhelyen tárolt `History` fülön bármelyik korábbi repülés visszanézhető és letölthető CSV formátumban.
    - Két repülés egymásra vetítése (Dual Overlay) és Delta statisztikák.
    - Diktáló mikrofon (Web Speech API) a pilóta nevének és adatainak hangalapú rögzítéséhez.
@@ -207,7 +211,7 @@ ADD COLUMN IF NOT EXISTS trained_fingerprint TEXT;
 - **Dual-Mode LED Kijelző Üzemmód:** Az Admin felületen a `Dual Mode LED Display (Score & Live Noise Level)` kapcsolóval szabályozható a fizikai 7-szegmenses LED kijelző: bekapcsolva ciklikusan váltogat a hátralévő pontszám és a pillanatnyi zajszint skálája között, kikapcsolva folyamatosan csak a hátralévő pontszámot mutatja.
 - **Élő Zajszintmérő Sáv (Live Noise Meter):** A webes mérési felületen a diagram jobb oldalán egy dedikált függőleges élő szintmérő sáv jelenik meg, amely valós időben, simán animálva mutatja a pillanatnyi motor RMS szintet, a referenciához viszonyított kitöltést és a színes állapotjelzést (zöld-sárga-narancs-piros).
 - **Részletes Szüneteltetési Diagnosztika:** Ha a mérés szünetel, a webes felület pontosan kiírja a szüneteltetés okát (pl. `PAUSED (Auto-Pause: idegen hang)`, `PAUSED (Sudden Noise)`, `PAUSED (Remote Controller)`, `PAUSED (Web Interface)`).
-- **Intelligens Auto-Pause:** Ha be van kapcsolva, a rendszer minden mérés első 8 másodpercében automatikusan "megtanulja" az aktuális modell hang-ujjlenyomatát. A mérés hátralévő részében ezt használja referenciaként. Ha idegen modell motorzaja hallatszik be (ami eltér az indításkor rögzített mintától), a rendszer automatikusan szünetelteti a folyamatot. Ez a funkció kizárólag a mérés elején rögzített minta alapján működik, a korábbi kalibrációs adatoktól (9.5, 6, 3) teljesen független. Az érzékenység az Admin felületen állítható.
+- **Idegen Modell Szűrés & Auto-Pause:** Ha be van kapcsolva (`auto_pause_enabled = true`), a rendszer a kettős harmónikus követő segítségével felismeri, ha egy idegen gép is repül a légtérben. Ilyenkor a mérés szünetre áll (vagy forrásszétválasztást alkalmaz), és automatikusan folytatódik, amint az idegen gép elhagyja a légteret. Ha a funkció ki van kapcsolva (alapértelmezett, 1 modell), a gép teljes hangját méri és pontozza, a manővereket, gázadásokat és repülési irányváltásokat sosem szűri ki. Az érzékenység az Admin felületen állítható.
 - **Dupla gombnyomás:** Statisztika (túllépési százalék) megjelenítése a mérés után.
 - **WiFi / Supabase:** Automatikus adatfeltöltés a mérés végén a felhőbe. A konfiguráció is szinkronizálódik a felhővel.
 

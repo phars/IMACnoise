@@ -367,30 +367,60 @@ if menu == "View Measurements":
                         )
 
             # --- FIXÁLT SEGÉDVONALAK ---
+            t_rms0 = float(selected_row.get('trained_rms_0') or selected_row.get('t_rms_0') or (config.get('trained_rms_0') if config else 0) or 0)
+            t_rms1 = float(selected_row.get('trained_rms_1') or selected_row.get('t_rms_1') or (config.get('trained_rms_1') if config else 0) or 0)
+            t_rms2 = float(selected_row.get('trained_rms_2') or selected_row.get('t_rms_2') or (config.get('trained_rms_2') if config else 0) or 0)
+            has_trained_levels = (t_rms0 > 0 or t_rms1 > 0 or t_rms2 > 0)
+            trained_list = []
+            if t_rms0 > 0: trained_list.append(("Pt 1 (9.5p)", t_rms0, "#81c784"))
+            if t_rms1 > 0: trained_list.append(("Pt 2 (6.0p)", t_rms1, "#ffb74d"))
+            if t_rms2 > 0: trained_list.append(("Pt 3 (3.0p)", t_rms2, "#e57373"))
+
             if scale_mode == "Sound Pressure (dB SPL)":
-                ref_y_val = ref_db
                 bg_y_val = bg_db
                 y_title = "Sound Pressure Level (dB SPL)"
                 y_range = [35, 125]
             else:
-                ref_y_val = ref_val
                 bg_y_val = bg_val
                 y_title = "Noise Level (RMS Amplitude)"
-                y_range = [0, max(ref_val * 1.3, max(curve_data) * 1.1)]
+                max_top = max([r[1] for r in trained_list]) if trained_list else ref_val
+                y_range = [0, max(max_top * 1.25, max(curve_data) * 1.1)]
 
-            # Reference line (Piros)
-            fig.add_shape(
-                type="line",
-                x0=0, y0=ref_y_val, x1=max(time_axis) if time_axis else 1, y1=ref_y_val,
-                line=dict(color="red", width=2, dash="dash"),
-                xref="x", yref="y1"
-            )
-            fig.add_annotation(
-                x=max(time_axis) if time_axis else 1, y=ref_y_val,
-                text=f"Ref ({ref_y_val:.1f} dB)" if scale_mode == "Sound Pressure (dB SPL)" else f"Reference ({int(ref_val)})",
-                showarrow=False, yshift=10, xanchor="right", font=dict(color="red"),
-                yref="y1"
-            )
+            if has_trained_levels:
+                for lbl, val_rms, col in trained_list:
+                    if scale_mode == "Sound Pressure (dB SPL)":
+                        val_y = max(30.0, 120.0 + 20.0 * math.log10(max(1.0, val_rms) / 8388608.0))
+                        ann_text = f"{lbl}: {val_y:.1f} dB"
+                    else:
+                        val_y = val_rms
+                        ann_text = f"{lbl}: {int(val_rms)}"
+                    fig.add_shape(
+                        type="line",
+                        x0=0, y0=val_y, x1=max(time_axis) if time_axis else 1, y1=val_y,
+                        line=dict(color=col, width=1.5, dash="dash"),
+                        xref="x", yref="y1"
+                    )
+                    fig.add_annotation(
+                        x=max(time_axis) if time_axis else 1, y=val_y,
+                        text=ann_text,
+                        showarrow=False, yshift=10, xanchor="right", font=dict(color=col, size=11),
+                        yref="y1"
+                    )
+            else:
+                # Fallback Reference line (Piros)
+                ref_y_val = ref_db if scale_mode == "Sound Pressure (dB SPL)" else ref_val
+                fig.add_shape(
+                    type="line",
+                    x0=0, y0=ref_y_val, x1=max(time_axis) if time_axis else 1, y1=ref_y_val,
+                    line=dict(color="red", width=2, dash="dash"),
+                    xref="x", yref="y1"
+                )
+                fig.add_annotation(
+                    x=max(time_axis) if time_axis else 1, y=ref_y_val,
+                    text=f"Ref ({ref_y_val:.1f} dB)" if scale_mode == "Sound Pressure (dB SPL)" else f"Reference ({int(ref_val)})",
+                    showarrow=False, yshift=10, xanchor="right", font=dict(color="red"),
+                    yref="y1"
+                )
 
             # Background Noise line (Zöld)
             fig.add_shape(
